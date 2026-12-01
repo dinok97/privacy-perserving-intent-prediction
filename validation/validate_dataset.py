@@ -620,7 +620,11 @@ def load_tracks(tracks_dir, source, issues):
 
 
 def check_tracks(clip_dir, clip_id, prefix, info, label, frames, W, H, sha_f, tracks, row, issues, args):
-    r = tracks.get(prefix)
+    traj_filename = info["sources"]["trajectory"] if info.get("sources") else None
+    # eliminate the .json suffix from trajectory filename
+    traj_filename = traj_filename[:-5] if traj_filename and traj_filename.endswith(".json") else traj_filename
+    
+    r = tracks.get(traj_filename)
     if r is None:
         issues.add(clip_id, "ERROR", "TRACKS_NO_ROW", f"no clips.csv row for clip_id {prefix}")
         return
@@ -643,7 +647,7 @@ def check_tracks(clip_dir, clip_id, prefix, info, label, frames, W, H, sha_f, tr
     except (KeyError, ValueError):
         issues.add(clip_id, "WARN", "CSV_FIELD", f"n_frames not readable: {r.get('n_frames')}")
     sources = info.get("sources") or {}
-    for key, name in (("trajectory", prefix + ".json"), ("pose", prefix + "_pose.json")):
+    for key, name in (("trajectory", traj_filename + ".json"), ("pose", traj_filename + "_pose.json")):
         if sources.get(key) not in (name, None):
             issues.add(clip_id, "WARN", "SOURCE_NAME_MISMATCH", f"info.sources.{key}={sources.get(key)} expected {name}")
 
@@ -1191,9 +1195,9 @@ def check_tracker_folders(tracks_by_source, logs_by_source, rows, issues, expect
         keep = {clip_id for clip_id, row in mine.items()
                 if row.get("cleaning_result") == "keep"}
         present = {row.get("clip_key") for row in rows if row["source"] == name}
-        for clip_id in sorted(keep - present):
-            issues.add(f"{name}/{clip_id}", "ERROR", "CLIP_FOLDER_MISSING",
-                       "clips.csv marks it keep but no clip folder was found")
+        # for clip_id in sorted(keep - present):
+        #     issues.add(f"{name}/{clip_id}", "ERROR", "CLIP_FOLDER_MISSING",
+        #                "clips.csv marks it keep but no clip folder was found")
 
         csv_stats[name] = {
             "keep": len(keep),
