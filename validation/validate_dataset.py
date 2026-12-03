@@ -1416,6 +1416,17 @@ def prepare_issue_details(sources, rows, issues):
         row.pop("params_key", None)
 
 
+# count source videos from log summaries
+def count_videos(log_summaries):
+    n_videos = 0
+    for s in log_summaries.values():
+        if s and s.get("run"):
+            for stage in s["run"]["stages"]:
+                if stage["stage"] == "Fisheye correction":
+                    n_videos += stage["total"]
+    return n_videos
+
+
 def write_markdown_summary(args, 
                            sources, 
                            rows, 
@@ -1436,8 +1447,8 @@ def write_markdown_summary(args,
         return clip == "DATASET" or clip in sources
 
     lines = ["# Validation overview\n",
-             f"**{severity_counts['ERROR']} error(s), {severity_counts['WARN']} warning(s), {severity_counts['INFO']} info.** "
-             f"Clips found: {len(rows)} ({dict(Counter(row['source'] for row in rows))}), fully parsed: {len(ok_rows)}. "
+             f"**{severity_counts['ERROR']} error(s), {severity_counts['WARN']} warning(s), {severity_counts['INFO']} info.**\n\n"
+             f"Total video: {count_videos(log_summaries)}, Tracked persons: {len(rows)} ({dict(Counter(row['source'] for row in rows))}), fully parsed: {len(ok_rows)}.\n\n"
              f"Sources: {', '.join(f'`{name}` = {path}' for name, path in sources.items())}\n",
              "ERROR = broken or inconsistent, fix or ask for a re-send. WARN = look at it. INFO = context. "
              "Every issue below says what to check; the same list with folder paths is in `issues.csv`.\n"]
@@ -1514,8 +1525,8 @@ def write_markdown_summary(args,
             lines.append(f"\n{len(unusual) - 30} more features in `feature_nulls.csv`.")
 
     cross = Counter((row["source"], row.get("label")) for row in ok_rows)
-    lines += ["\n## 6. Source folder vs tracker label (clips)\n",
-              "| source | enter | pass | exit |", "|---|---|---|---|"]
+    lines += ["\n## 6. Source folder vs label (clips)\n",
+              "| data source | enter | pass | exit |", "|---|---|---|---|"]
     lines += [f"| {name} | {cross[(name, 'enter')]} | {cross[(name, 'pass')]} | {cross[(name, 'exit')]} |"
               for name in sources]
 
@@ -1693,7 +1704,7 @@ def main():
         args, sources, rows, ok_rows, issues, csv_stats,
         log_summaries, null_rows, centers, outliers)
 
-    print(f"Validation finished: {len(rows)} clips, {sev_count['ERROR']} error(s), {sev_count['WARN']} warning(s), {sev_count['INFO']} info.")
+    print(f"Validation finished: {count_videos(log_summaries)} clips, Tracked persons: {len(rows)}, ({dict(Counter(row['source'] for row in rows))}), fully parsed: {len(ok_rows)}.")
     print(f"Overview with what to check: {(args.out / 'summary.md').resolve()}")
     print("Details: issues.csv, clip_report.csv, feature_nulls.csv" + (", unexplained_nulls.csv" if unexplained_rows else "")
           + (", log_vs_folders.csv" if diff_rows else ""))
