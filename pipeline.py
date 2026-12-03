@@ -2,6 +2,7 @@
 
 From the repository root:
   python pipeline.py --source-dir INPUT --with-3d --lingbot-runs RUNS
+  python pipeline.py --source-video VIDEO --with-3d --lingbot-config FILE --fail-fast
   python pipeline.py --processed-manifest CLIPS.json --with-3d --lingbot-runs RUNS
 
 Processed manifests accept Dino's clip-path list or {video, trajectory, pose}
@@ -57,7 +58,7 @@ logging.getLogger(__name__).
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 import inspect
 import logging
@@ -507,6 +508,11 @@ def run_pipeline(*, source_dir=SOURCE_DIR,
     records = []
     videos = tracked = None
     try:
+        if with_3d:
+            config_error = geometry.preflight_depth_runtime(lingbot_command_config, lingbot_runs, output)
+            if config_error is not None:
+                logger.warning('Fresh LingBot inference is unavailable. Clips with matching cached depth can still run: %s',
+                               config_error)
         if processed_manifest is None:
             clean_source_videos(source_dir)
             videos = list_videos(source_dir)
@@ -632,10 +638,13 @@ def run_pipeline(*, source_dir=SOURCE_DIR,
 def main():
     global CAPTURE_OUTPUT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--source-dir', type=Path, default=SOURCE_DIR)
+    raw_source = parser.add_mutually_exclusive_group()
+    raw_source.add_argument('--source-dir', type=Path, default=SOURCE_DIR)
+    raw_source.add_argument('--source-video', type=Path,
+                            help='Run one video using a temporary copy')
     parser.add_argument('--output', type=Path, default=None,
-                        help='Output directory (default: data/pipeline/<name of the input folder>, so every input folder '
-                             'gets its own background and run summary). Use a fresh directory for 3D after upgrading from an older version.')
+                        help='Output directory (default: data/pipeline/<input folder name or video stem>). '
+                             'Use a fresh directory for 3D after upgrading from an older version.')
     parser.add_argument('--processed-manifest', type=Path, help='Reuse saved clips/trajectory JSON; skip fisheye and YOLO stages')
     parser.add_argument('--with-3d', action='store_true', help='Append LingBot distances and closure rates to 2D features')
     parser.add_argument('--shareable-depth-preview-dir', type=Path,
@@ -657,18 +666,35 @@ def main():
     args = parser.parse_args()
     if args.shareable_depth_preview_dir is not None and not args.with_3d:
         parser.error('--shareable-depth-preview-dir requires --with-3d')
+    if args.source_video is not None:
+        if args.processed_manifest is not None:
+            parser.error('--source-video cannot be combined with --processed-manifest')
+        if not args.source_video.is_file() or args.source_video.suffix.lower() not in VIDEO_EXTENSIONS:
+            parser.error('--source-video must point to an existing supported video file')
     
     CAPTURE_OUTPUT = not args.show_output
-    if args.output is None:  # one output folder per input folder
-        name = args.processed_manifest.resolve().parent.name if args.processed_manifest else args.source_dir.resolve().name
+    if args.output is None:
+        if args.source_video is not None:
+            name = args.source_video.stem
+        else:
+            name = args.processed_manifest.resolve().parent.name if args.processed_manifest else args.source_dir.resolve().name
         args.output = PROJECT / 'data/pipeline' / name
     log_file = setup_logging(args.output.resolve() / 'logs')
     if args.show_output:
         CONSOLE.live = False  # raw prints would land in the middle of the in-place line
     logger.debug('Log file: %s', log_file)
-    try:
-        result = run_pipeline(
-                source_dir=args.source_dir, 
+    with ExitStack() as stack:
+        source_dir = args.source_dir
+        if args.source_video is not None:
+            try:
+                source_dir = Path(stack.enter_context(TemporaryDirectory(prefix='pipeline-input-')))
+                shutil.copyfile(args.source_video, source_dir / args.source_video.name)
+            except OSError as error:
+                logger.error('Cannot stage input video %s: %s', args.source_video, error)
+                sys.exit(1)
+        try:
+            result = run_pipeline(
+                source_dir=source_dir,
                 output=args.output, 
                 processed_manifest=args.processed_manifest,
                 with_3d=args.with_3d, 
@@ -683,8 +709,8 @@ def main():
                 privacy_tiers=not args.no_privacy_tiers,
                 shareable_depth_preview_dir=args.shareable_depth_preview_dir,
             )
-    except Exception:
-        sys.exit(1)  # already logged with traceback
+        except Exception:
+            sys.exit(1)  # already logged with traceback
     sys.exit(2 if result['failed_clips'] else 0)
 
 

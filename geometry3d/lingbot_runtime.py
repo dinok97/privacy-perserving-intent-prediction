@@ -21,13 +21,13 @@ Remote jobs are retained for diagnostics; no system packages/drivers are changed
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shlex
 import subprocess
 import uuid
 
 ADAPTER = Path(__file__).with_name('lingbot_inference.py')
-UPSTREAM_REPOSITORY = 'https://github.com/Robbyant/lingbot-map'
 
 
 def required(config, key):
@@ -48,7 +48,26 @@ def adapter_args(config, repo, checkpoint, video, output):
 
 def local_path(value, base):
     p = Path(value).expanduser()
-    return (base / p).resolve() if not p.is_absolute() else p.resolve()
+    # Keep a virtual environment's bin/python symlink so Python sees pyvenv.cfg.
+    return p if p.is_absolute() else base / p
+
+
+def local_runtime_paths(config, config_path):
+    base = Path(config_path).resolve().parent
+    python, repo, checkpoint = (local_path(required(config, key), base)
+                                for key in ('python', 'repo', 'checkpoint'))
+    if not python.is_file():
+        raise FileNotFoundError(f'LingBot Python executable missing: {python}. '
+                                'Set python in --lingbot-config to the LingBot environment executable.')
+    if not os.access(python, os.X_OK):
+        raise PermissionError(f'LingBot Python is not executable: {python}')
+    if not (repo / 'lingbot_map/models/gct_stream.py').is_file():
+        raise FileNotFoundError(f'Not a compatible LingBot checkout: {repo}. '
+                                'Set repo in --lingbot-config to the LingBot checkout.')
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f'LingBot checkpoint missing: {checkpoint}. '
+                                'Set checkpoint in --lingbot-config to the weights file.')
+    return python, repo, checkpoint
 
 
 def run(config, config_path, video, output, log):
@@ -56,13 +75,7 @@ def run(config, config_path, video, output, log):
     base = Path(config_path).resolve().parent
     video, output = Path(video).resolve(), Path(output).resolve()
     if runtime == 'local':
-        python = local_path(required(config, 'python'), base)
-        repo = local_path(required(config, 'repo'), base)
-        checkpoint = local_path(required(config, 'checkpoint'), base)
-        if not python.is_file():
-            raise FileNotFoundError(f'LingBot Python executable missing: {python}. '
-                f'Install {UPSTREAM_REPOSITORY} in its own environment and set python, repo and checkpoint '
-                'in --lingbot-config (see lingbot.local.example.json).')
+        python, repo, checkpoint = local_runtime_paths(config, config_path)
         argv = [str(python), str(ADAPTER), *adapter_args(config, repo, checkpoint, video, output)]
         subprocess.run(argv, cwd=repo, check=True, stdout=log, stderr=subprocess.STDOUT)
         return
@@ -104,8 +117,10 @@ def run(config, config_path, video, output, log):
     remote(['mkdir', '-p', '-m', '700', str(job)])
     subprocess.run([*scp, str(ADAPTER), f'{scp_host}:{job}/lingbot_inference.py'],
                    check=True, stdout=log, stderr=subprocess.STDOUT)
+    # A numeric Docker UID may not have a passwd entry for PyTorch's getpass lookup.
     command = ['docker', 'run', '--rm', '--shm-size=8g', '--user', f'{uid}:{gid}',
-               '-e', 'HOME=/tmp', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+               '-e', 'HOME=/tmp', '-e', 'USER=lingbot', '-e', 'LOGNAME=lingbot',
+               '-e', 'PYTHONDONTWRITEBYTECODE=1',
                '--mount', f'type=bind,src={repo},dst=/lingbot,readonly',
                '--mount', f'type=bind,src={checkpoint},dst=/model/weights.pt,readonly',
                '--mount', f'type=bind,src={job},dst=/job', '-w', '/lingbot']

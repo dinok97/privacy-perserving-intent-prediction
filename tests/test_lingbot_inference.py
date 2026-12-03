@@ -157,6 +157,11 @@ class RuntimeTests(unittest.TestCase):
         python = self.root / 'external environment/python.exe'
         python.parent.mkdir()
         python.touch()
+        python.chmod(0o700)
+        model = self.root / 'separate repo/lingbot_map/models/gct_stream.py'
+        model.parent.mkdir(parents=True)
+        model.touch()
+        (self.root / 'weights.pt').touch()
         config = {'runtime': 'local', 'python': str(python), 'repo': 'separate repo', 'checkpoint': 'weights.pt'}
         with patch.object(runtime.subprocess, 'run') as run:
             runtime.run(config, self.config_path, self.video, self.output, io.StringIO())
@@ -172,6 +177,18 @@ class RuntimeTests(unittest.TestCase):
                 runtime.run(self.config, self.config_path, self.video, self.output, io.StringIO())
         self.assertEqual(run.call_count, 1)
         self.assertIn('nvidia-smi -L', run.call_args.args[0][-1])
+
+    def test_local_path_keeps_virtualenv_python_symlink(self):
+        interpreter = self.root / 'base-python'
+        interpreter.touch()
+        alias = self.root / 'venv/bin/python'
+        alias.parent.mkdir(parents=True)
+        try:
+            alias.symlink_to(interpreter)
+        except OSError as error:
+            self.skipTest(f'Symlinks unavailable: {error}')
+        self.assertNotEqual(alias.resolve(), alias)
+        self.assertEqual(runtime.local_path('venv/bin/python', self.root), alias)
 
     def test_ssh_job_quotes_paths_runs_adapter_and_downloads_outputs(self):
         calls = []
@@ -189,6 +206,8 @@ class RuntimeTests(unittest.TestCase):
         docker = next(shlex.split(argv[-1]) for argv in calls if argv[0] == 'ssh' and argv[-1].startswith('docker '))
         self.assertIn('/job/' + self.video.name, docker)
         self.assertIn('type=bind,src=/srv/lingbot,dst=/lingbot,readonly', docker)
+        self.assertIn('USER=lingbot', docker)
+        self.assertIn('LOGNAME=lingbot', docker)
         self.assertIn('--gpus', docker)
         uploads = [argv for argv in calls if argv[0] == 'scp' and '-r' not in argv]
         self.assertEqual(len(uploads), 2)
