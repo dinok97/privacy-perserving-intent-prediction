@@ -47,6 +47,16 @@ class DepthContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timing'):
             geometry.select_depth_run(self.root, self.info)
 
+    def test_bad_local_config_does_not_prevent_reusing_depth(self):
+        p = self.manifest(self.info)
+        config = self.root / 'lingbot.json'
+        geometry.save(config, {'runtime': 'local', 'python': 'absent-python',
+                               'repo': 'lingbot', 'checkpoint': 'weights.pt'})
+        warning = geometry.preflight_depth_runtime(config, p.parent, self.root / 'output')
+        self.assertIsInstance(warning, FileNotFoundError)
+        reused = geometry.ensure_depth_run('clip.mp4', self.info, p.parent, self.root / 'work', config)
+        self.assertEqual(reused, p)
+
     def test_missing_depth_does_not_fall_back_to_original_video(self):
         self.manifest({**self.info, 'sha256': 'other'})
         with self.assertRaisesRegex(ValueError, 'exact clip'):
@@ -132,6 +142,51 @@ class PipelineCleanupContracts(unittest.TestCase):
         (self.root / 'old-clip' / 'geometry_3d').mkdir(parents=True)
         with self.assertRaisesRegex(ValueError, 'fresh --output'):
             pipeline.run_pipeline(output=self.root, with_3d=True)
+
+    def test_bad_local_config_stops_uncached_run_before_tracking(self):
+        output = self.root / 'output'
+        config = self.root / 'lingbot.json'
+        geometry.save(config, {'runtime': 'local', 'python': 'absent-python',
+                               'repo': 'lingbot', 'checkpoint': 'weights.pt'})
+        with patch.object(pipeline, 'clean_source_videos') as cleanup, \
+                patch.object(pipeline, 'run_trajectory_tracker') as tracker, \
+                self.assertLogs('pipeline', level='ERROR'), \
+                self.assertRaisesRegex(FileNotFoundError, 'LingBot Python executable missing'):
+            pipeline.run_pipeline(source_dir=self.root, output=output, with_3d=True,
+                                  lingbot_runs=self.root / 'empty', lingbot_command_config=config)
+        cleanup.assert_not_called()
+        tracker.assert_not_called()
+        summary = geometry.load(output / 'pipeline_run.json')
+        self.assertEqual(summary['status'], 'failed')
+        self.assertIn('LingBot Python executable missing', summary['error'])
+
+    def test_source_video_stages_only_the_selected_file_and_cleans_up_on_failure(self):
+        source = self.root / 'source'
+        source.mkdir()
+        selected = source / 'one clip.mp4'
+        selected.write_bytes(b'one clip')
+        neighbour = source / 'other.mp4'
+        neighbour.write_bytes(b'other clip')
+        output = self.root / 'output'
+        staged = {}
+
+        def fail_pipeline(*, source_dir, **kwargs):
+            staged.update({file.name: file.read_bytes() for file in source_dir.iterdir()})
+            raise RuntimeError('Test failure')
+
+        args = ['pipeline.py', '--source-video', str(selected), '--output', str(output)]
+        with patch.object(sys, 'argv', args), \
+                patch.object(pipeline, 'setup_logging', return_value=output / 'pipeline.log'), \
+                patch.object(pipeline, 'run_pipeline', side_effect=fail_pipeline) as run, \
+                self.assertRaises(SystemExit) as exit_code:
+            pipeline.main()
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertEqual(staged, {selected.name: b'one clip'})
+        scratch = run.call_args.kwargs['source_dir']
+        self.assertNotEqual(scratch, source)
+        self.assertFalse(scratch.exists())
+        self.assertEqual(selected.read_bytes(), b'one clip')
+        self.assertEqual(neighbour.read_bytes(), b'other clip')
 
     def test_raw_3d_tracking_clips_are_private_even_on_failure(self):
         source = self.root / 'source'

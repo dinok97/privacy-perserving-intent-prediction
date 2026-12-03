@@ -184,6 +184,27 @@ def select_depth_run(runs_root, info):
     return None
 
 
+def preflight_depth_runtime(command_config, runs_root, output):
+    """Check local inference setup before processing a run without a depth cache."""
+    if command_config is None:
+        return
+    config_path = Path(command_config).resolve()
+    try:
+        config = load(config_path)
+        if not isinstance(config, dict):
+            raise ValueError(f'LingBot configuration must be a JSON object: {config_path}')
+        if config.get('runtime') == 'local':
+            from .lingbot_runtime import local_runtime_paths
+            local_runtime_paths(config, config_path)
+    except (OSError, ValueError) as error:
+        root = Path(runs_root)
+        if (root.is_file() or next(root.rglob('processing_manifest.json'), None) is not None
+                or next(Path(output).glob('*/geometry_3d/lingbot_run/processing_manifest.json'), None) is not None):
+            # A matching cache takes precedence over a fresh inference configuration.
+            return error
+        raise
+
+
 def ensure_depth_run(video, info, runs_root, workspace, command_config=None):
     run = Path(workspace) / 'lingbot_run'
     manifest = run / 'processing_manifest.json'

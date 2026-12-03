@@ -143,6 +143,7 @@ This runs steps 1–5 on every video and writes to `data/pipeline/<input folder 
 | Option | Use |
 |---|---|
 | `--source-dir DIR` | read videos from another folder |
+| `--source-video FILE` | run one video using a temporary copy |
 | `--output DIR` | write somewhere other than `data/pipeline/<input folder name>/` |
 | `--device cuda` | run YOLO on the GPU |
 | `--skip-undistort` | keep the original image geometry |
@@ -187,6 +188,18 @@ python pipeline.py --processed-manifest inputs.json --with-3d --lingbot-runs dat
 Cached depth in `data/lingbot/` is used when it matches the video. For new
 predictions, copy `geometry3d/lingbot.local.example.json`, fill in your
 LingBot paths and add `--lingbot-config <your file>`.
+
+To test a local LingBot setup on one source video, run this from the repository root.
+
+```sh
+python pipeline.py --source-video /path/to/clip.mp4 --with-3d \
+  --lingbot-config data/lingbot.local.json --fail-fast
+```
+
+Set `python`, `repo`, and `checkpoint` in the config to your installed LingBot
+environment, checkout, and weights. For a test of fresh inference, pass
+`--lingbot-runs` with an empty directory and choose a new `--output` directory.
+Run in a terminal to approve the placement background when prompted.
 
 The 3D values use the whole clip, so they are **not causal**, and metres are
 estimated from an assumed door width (`--door-width-m`, default 0.825).
