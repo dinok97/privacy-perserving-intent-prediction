@@ -24,7 +24,11 @@ FEATURE_NAMES = (
     "target_alignment_deg",
     "doorward_velocity_bh_s",
 )
-FEATURE_SETS = ("full", "core4")
+# F0 is <clip>_features.json; F1-F4 are the privacy tiers written next to it as
+# <clip>_features_F<n>.json (see privacy/README.md). core4 is the four-signal baseline.
+TIERS = ("F0", "F1", "F2", "F3", "F4")
+FEATURE_SETS = ("core4", *TIERS)
+HIDDEN = 32
 SUPPORTED_SCHEMAS = ("feat-0.3", "feat-0.4")
 LABELS = {"pass": 0, "enter": 1}
 TIME_TOLERANCE = 0.0001  # Exported timestamps are rounded to four decimal places.
@@ -40,6 +44,7 @@ class Clip:
     track_start: dict = field(default_factory=dict)
     feature_path: Path | None = None
     source_video: tuple[str, str] | None = None
+    tiers: dict = field(default_factory=dict)  # tier -> {"frames", "scene", "track_start"}
 
 
 def read_groups(path):
@@ -59,7 +64,32 @@ def read_groups(path):
     return groups
 
 
-def load_clips(root, groups=None, *, source_videos=None):
+def tier_view(data):
+    return {"frames": data["frames"], "scene": data.get("scene_summary", {}),
+            "track_start": data.get("track_summary", {}).get("causal", {})}
+
+
+def attach_tiers(path, data, clip, tiers, audit):
+    """Load the F1-F4 file of a clip next to its F0 file. False if one is missing or misaligned."""
+    clip.tiers["F0"] = tier_view(data)
+    for tier in tiers:
+        if tier == "F0":
+            continue
+        source = path.with_name(f"{path.stem}_{tier}.json")
+        if not source.is_file():
+            audit[f"clips_without_{tier}_file"] += 1
+            return False
+        view = tier_view(json.loads(source.read_text(encoding="utf-8"))["data"])
+        # The tiers only delete keys, so frame order and timestamps must match F0 exactly.
+        if [frame.get("t") for frame in view["frames"]] != [frame.get("t") for frame in data["frames"]]:
+            audit[f"clips_with_misaligned_{tier}"] += 1
+            return False
+        clip.tiers[tier] = view
+    return True
+
+
+def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
+    """F0 files drive the labels, groups and split; `tiers` are the extra files every clip must have."""
     files = sorted(root.rglob("*_features.json"))
     if not files:
         raise ValueError(f"No *_features.json files found in {root}")
@@ -139,9 +169,11 @@ def load_clips(root, groups=None, *, source_videos=None):
         if info["schema_version"] == "feat-0.3":
             backfill_motion(data["frames"], info)
             audit["legacy_clips_backfilled"] += 1
-        clips.append(Clip(group, LABELS[info["label"]], data["frames"],
-                          target.get("segment_px"), scene, track_start, feature_path=path,
-                          source_video=source_video))
+        clip = Clip(group, LABELS[info["label"]], data["frames"],
+                    target.get("segment_px"), scene, track_start, feature_path=path,
+                    source_video=source_video)
+        if attach_tiers(path, data, clip, tiers, audit):
+            clips.append(clip)
     return clips, {"input_labels": dict(labels), "input_schemas": dict(schemas), **audit}
 
 
@@ -287,18 +319,27 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
     if feature_set == "core4":
         return sequence
 
-    context = dict(flatten_features(clip.scene, "scene_summary"))
-    context.update(flatten_features(clip.track_start, "track_summary.causal"))
+    # The window is chosen once, on the F0 file (it needs ground_px, dist_px and bh_ref_px,
+    # which F1/F4 remove). Every tier then reads the same frame indices from its own file,
+    # so all models see the same clips, time steps and labels and differ only in the fields kept.
+    index_of = {id(frame): index for index, frame in enumerate(clip.frames)}
+    view = clip.tiers[feature_set]
+    context = dict(flatten_features(view["scene"], "scene_summary"))
+    context.update(flatten_features(view["track_start"], "track_summary.causal"))
     rows = []
     for core, frame in zip(sequence, frames):
         row = {}
         if frame is not None:
             row.update(context)
+            tier_frame = view["frames"][index_of[id(frame)]]
             for block in ("pos", "kin", "pose", "scene_rel"):
-                row.update(flatten_features(frame.get(block), block))
-            for column in (1, 3):
-                if np.isfinite(core[column]):
-                    row[FEATURE_NAMES[column]] = float(core[column])
+                row.update(flatten_features(tier_frame.get(block), block))
+            if feature_set == "F0":
+                # The unfiltered baseline also gets the two signals computed from the pixel fields
+                # (closure rate and door-normal velocity); F1-F4 lack the fields they are computed from.
+                for column in (1, 3):
+                    if np.isfinite(core[column]):
+                        row[FEATURE_NAMES[column]] = float(core[column])
         rows.append(row)
     return rows
 
@@ -333,6 +374,8 @@ def split_clips(clips, seed, holdout_group=None):
 def make_datasets(clips, splits, args, feature_set="core4"):
     if feature_set not in FEATURE_SETS:
         raise ValueError(f"Unknown feature set: {feature_set}")
+    if feature_set in TIERS and any(feature_set not in clip.tiers for clip in clips):
+        raise ValueError(f"The {feature_set} files were not loaded; pass tiers including it to load_clips.")
     windows = {}
     coverage = {}
     for name, indices in splits.items():
@@ -423,42 +466,75 @@ def train_logistic(datasets, output, seed):
     return model.predict_proba(aggregate(datasets["test"][0]))[:, 1]
 
 
-def train_gru(datasets, output, args):
+def build_gru(input_size):
+    from torch import nn
+
+    class IntentGRU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gru = nn.GRU(input_size, hidden_size=HIDDEN, batch_first=True)
+            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+
+        def forward(self, values):  # values: (batch, steps, channels)
+            _, hidden = self.gru(values)
+            return self.head(hidden[-1]).squeeze(-1)
+
+    return IntentGRU()
+
+
+def build_cnn(input_size):
+    """Two 1D convolutions along time, global average pooling, linear output (as in Jesper, Sec. 4.6.1)."""
+    from torch import nn
+
+    class IntentCNN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # padding=1 keeps the number of time steps; the kernel size of 3 is our choice
+            # (the thesis does not state it).
+            self.conv = nn.Sequential(
+                nn.Conv1d(input_size, HIDDEN, kernel_size=3, padding=1), nn.ReLU(),
+                nn.Conv1d(HIDDEN, HIDDEN, kernel_size=3, padding=1), nn.ReLU(),
+            )
+            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+
+        def forward(self, values):  # values: (batch, steps, channels)
+            features = self.conv(values.transpose(1, 2))  # Conv1d wants (batch, channels, steps)
+            return self.head(features.mean(dim=2)).squeeze(-1)  # average over time
+
+    return IntentCNN()
+
+
+def train_network(name, build, datasets, output, args):
+    """Shared training loop for the GRU and the 1D-CNN: same data, loss, optimiser and early stopping."""
     from copy import deepcopy
     import torch
     from torch import nn
     from torch.utils.data import DataLoader, TensorDataset
 
+    requested = getattr(args, "device", "auto")
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if requested == "auto" else requested)
+    patience = getattr(args, "patience", 5)
     torch.manual_seed(args.seed)
-    torch.set_num_threads(4)
-
-    class IntentGRU(nn.Module):
-        def __init__(self, input_size):
-            super().__init__()
-            self.gru = nn.GRU(input_size, hidden_size=32, batch_first=True)
-            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(32, 1))
-
-        def forward(self, values):
-            _, hidden = self.gru(values)
-            return self.head(hidden[-1]).squeeze(-1)
+    if device.type == "cpu":
+        torch.set_num_threads(4)
 
     tensors = {
         split: (torch.from_numpy(values), torch.tensor(labels, dtype=torch.float32))
         for split, (values, labels) in datasets.items()
     }
     x_train, y_train = tensors["train"]
-    x_val, y_val = tensors["validation"]
-    model = IntentGRU(x_train.shape[-1])
+    x_val, y_val = (tensor.to(device) for tensor in tensors["validation"])
+    model = build(x_train.shape[-1]).to(device)
     batches = DataLoader(TensorDataset(x_train, y_train), batch_size=32, shuffle=True)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=0.0001)
-    criterion = nn.BCEWithLogitsLoss(pos_weight=(1 - y_train).sum() / y_train.sum())
+    criterion = nn.BCEWithLogitsLoss(pos_weight=((1 - y_train).sum() / y_train.sum()).to(device))
     best_loss = float("inf")
     best_state = None
     for epoch in range(args.epochs):
         model.train()
         for features, labels in batches:
             optimizer.zero_grad()
-            criterion(model(features), labels).backward()
+            criterion(model(features.to(device)), labels.to(device)).backward()
             optimizer.step()
         model.eval()
         with torch.no_grad():
@@ -466,15 +542,23 @@ def train_gru(datasets, output, args):
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
             best_state = deepcopy(model.state_dict())
-        elif best_state is not None and epoch - best_epoch >= 5:
+        elif best_state is not None and epoch - best_epoch >= patience:
             break
     if best_state is None:
-        raise RuntimeError("GRU training did not produce a finite validation loss.")
+        raise RuntimeError(f"{name} training did not produce a finite validation loss.")
     model.load_state_dict(best_state)
-    torch.save({"state_dict": best_state, "input_size": x_train.shape[-1], "hidden_size": 32,
-                "best_epoch": best_epoch + 1}, output / "gru.pt")
+    torch.save({"state_dict": best_state, "input_size": x_train.shape[-1], "hidden_size": HIDDEN,
+                "best_epoch": best_epoch + 1}, output / f"{name}.pt")
     with torch.no_grad():
-        return model(tensors["test"][0]).sigmoid().numpy()
+        return model(tensors["test"][0].to(device)).sigmoid().cpu().numpy()
+
+
+def train_gru(datasets, output, args):
+    return train_network("gru", build_gru, datasets, output, args)
+
+
+def train_cnn(datasets, output, args):
+    return train_network("cnn", build_cnn, datasets, output, args)
 
 
 def evaluate(labels, probabilities):
@@ -489,61 +573,127 @@ def evaluate(labels, probabilities):
     }
 
 
+MODEL_NAMES = ("logistic", "gru", "cnn")
+
+
+def parse_models(spec):
+    """'all', one model, or a comma-separated list such as 'gru,cnn'. Returns the models in a fixed order."""
+    names = {part.strip().lower() for part in spec.split(",") if part.strip()}
+    unknown = names - {"all", *MODEL_NAMES}
+    if not names or unknown:
+        raise ValueError(f"Unknown model {sorted(unknown) or spec!r}; use all or any of {', '.join(MODEL_NAMES)}.")
+    return MODEL_NAMES if "all" in names else tuple(name for name in MODEL_NAMES if name in names)
+
+
+def parse_feature_sets(spec):
+    """'all', names, or ranges, comma-separated: 'F1,F4', 'F0-F4', 'F2-F4', 'core4,F0-F2'."""
+    chosen = set()
+    for part in (part.strip() for part in spec.split(",")):
+        token = part.upper().replace("CORE4", "core4")
+        low, dash, high = token.partition("-")
+        if token == "ALL":
+            chosen.update(FEATURE_SETS)
+        elif token in FEATURE_SETS:
+            chosen.add(token)
+        elif dash and low in TIERS and high in TIERS and TIERS.index(low) <= TIERS.index(high):
+            chosen.update(TIERS[TIERS.index(low):TIERS.index(high) + 1])
+        else:
+            raise ValueError(f"Unknown feature set {part!r}; use all, core4, F0-F4 or a range like F2-F4.")
+    return tuple(name for name in FEATURE_SETS if name in chosen)
+
+
+def argument(parser_function):
+    def convert(text):
+        try:
+            return parser_function(text)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+    return convert
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
-    parser.add_argument("--output", type=Path, default=Path("data/training/intent"))
-    parser.add_argument("--model", choices=("logistic", "gru", "both"), default="logistic")
-    parser.add_argument("--features", choices=FEATURE_SETS, default="full",
-                        help="Use exported predictor fields or the four-feature baseline")
+    parser.add_argument("--output", type=Path, default=Path("data/training/intent"),
+                        help="Each feature set is written to its own subfolder, e.g. <output>/F2")
+    parser.add_argument("--model", type=argument(parse_models), default=MODEL_NAMES, metavar="MODELS",
+                        help="all (default), one of logistic, gru, cnn, or a comma-separated list such as gru,cnn")
+    parser.add_argument("--features", type=argument(parse_feature_sets), default=FEATURE_SETS, metavar="SETS",
+                        help="all (default) = core4 and F0-F4; or names and ranges such as F1,F4 / F2-F4 / "
+                             "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
+                             "privacy tier (needs the *_features_F<n>.json files next to the exports)")
     parser.add_argument("--horizon", type=float, default=1.0, help="Seconds before the event")
     parser.add_argument("--window", type=float, default=0.5, help="Seconds of observed motion")
     parser.add_argument("--steps", type=int, default=6, help="Samples in each model input window")
     parser.add_argument("--max-gap", type=float, default=0.25, help="Maximum gap for motion derivatives, in seconds")
     parser.add_argument("--groups-csv", type=Path, help="Optional source_clip,group mapping")
+    parser.add_argument("--source-manifest", type=Path,
+                        help="Only use the source videos in this manifest, e.g. Jesper's cohort from "
+                             "match_thesis_videos.py (default: every export). The notebook uses it by default.")
     parser.add_argument("--holdout-group", help="Use one whole camera or layout group for testing")
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--patience", type=int, default=5, help="Epochs without validation improvement before stopping")
+    parser.add_argument("--device", default="auto", help="auto (GPU if available), cpu or cuda")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", help="Inspect data and split coverage without fitting a model")
     args = parser.parse_args()
     if not all(np.isfinite(v) and v > 0 for v in (args.horizon, args.window, args.max_gap)):
         parser.error("--horizon, --window and --max-gap must be positive and finite")
-    if args.steps < 3 or args.epochs < 1:
-        parser.error("--steps must be at least 3 and --epochs must be positive")
+    if args.steps < 3 or args.epochs < 1 or args.patience < 1:
+        parser.error("--steps must be at least 3 and --epochs and --patience must be positive")
 
-    clips, audit = load_clips(args.data, read_groups(args.groups_csv))
-    splits = split_clips(clips, args.seed, args.holdout_group)
-    datasets, coverage, feature_names = make_datasets(clips, splits, args, args.features)
-    report = {
-        "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
-        "max_gap_s": args.max_gap, "seed": args.seed, "split": coverage, "audit": audit,
-        "grouping": "provided" if args.groups_csv else "recording_date", "feature_set": args.features,
-        "feature_count": len(feature_names),
-        "feature_order": [*feature_names, *(name + "_available" for name in feature_names)],
-    }
-    print(json.dumps({key: value for key, value in report.items() if key != "feature_order"}, indent=2), flush=True)
-    if args.dry_run:
-        return
-    if any(len(set(labels)) != 2 for _, labels in datasets.values()):
-        parser.error("Every split needs usable enter and pass windows. Check coverage or choose another horizon.")
-    if args.output.exists() and any(args.output.iterdir()):
-        parser.error("Choose an empty --output directory for this run.")
-    if args.model in ("gru", "both"):
-        try:
-            import torch  # Check before writing any model files.
-        except ImportError:
-            parser.error("Install PyTorch to train the GRU.")
-    args.output.mkdir(parents=True, exist_ok=True)
-    datasets, report["normalization"] = normalize(datasets)
-    report["test_metrics"] = {}
-    if args.model in ("logistic", "both"):
-        probabilities = train_logistic(datasets, args.output, args.seed)
-        report["test_metrics"]["logistic"] = evaluate(datasets["test"][1], probabilities)
-    if args.model in ("gru", "both"):
-        probabilities = train_gru(datasets, args.output, args)
-        report["test_metrics"]["gru"] = evaluate(datasets["test"][1], probabilities)
-    (args.output / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(report["test_metrics"], indent=2))
+    variants, models = args.features, args.model
+    outputs = {variant: args.output / variant for variant in variants}
+    if not args.dry_run:
+        for output in outputs.values():  # check every folder before the first model is trained
+            if output.exists() and any(output.iterdir()):
+                parser.error(f"Choose an empty --output directory for this run ({output} is not empty).")
+        if set(models) & {"gru", "cnn"}:
+            try:
+                import torch  # Check before writing any model files.
+            except ImportError:
+                parser.error("Install PyTorch to train the GRU or the 1D-CNN.")
+
+    tiers = tuple(dict.fromkeys(("F0", *(variant for variant in variants if variant in TIERS))))
+    if args.source_manifest is not None and not args.source_manifest.is_file():
+        parser.error(f"{args.source_manifest} not found. Create it with training/match_thesis_videos.py.")
+    clips, audit = load_clips(args.data, read_groups(args.groups_csv),
+                              source_videos=read_source_videos(args.source_manifest), tiers=tiers)
+    splits = split_clips(clips, args.seed, args.holdout_group)  # one split shared by every feature set
+    reference = None
+    for variant in variants:
+        datasets, coverage, feature_names = make_datasets(clips, splits, args, variant)
+        if reference is None:
+            reference = coverage
+        elif coverage != reference:  # cannot happen while windows come from F0; guards the comparison
+            parser.error(f"{variant} saw different clips than {variants[0]}; the models would not be comparable.")
+        report = {
+            "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
+            "max_gap_s": args.max_gap, "seed": args.seed, "split": coverage, "audit": audit,
+            "source_manifest": str(args.source_manifest) if args.source_manifest else None,
+            "grouping": "provided" if args.groups_csv else "recording_date", "feature_set": variant,
+            "feature_count": len(feature_names),
+            "feature_order": [*feature_names, *(name + "_available" for name in feature_names)],
+        }
+        shown = {key: value for key, value in report.items() if key != "feature_order"}
+        if variant != variants[0]:  # the split and audit are identical, so print them once
+            shown = {key: shown[key] for key in ("feature_set", "feature_count")}
+        print(json.dumps(shown, indent=2), flush=True)
+        if args.dry_run:
+            continue
+        if any(len(set(labels)) != 2 for _, labels in datasets.values()):
+            parser.error("Every split needs usable enter and pass windows. Check coverage or choose another horizon.")
+        output = outputs[variant]
+        output.mkdir(parents=True, exist_ok=True)
+        datasets, report["normalization"] = normalize(datasets)
+        report["test_metrics"] = {}
+        trainers = {"logistic": lambda: train_logistic(datasets, output, args.seed),
+                    "gru": lambda: train_gru(datasets, output, args),
+                    "cnn": lambda: train_cnn(datasets, output, args)}
+        for model in models:
+            report["test_metrics"][model] = evaluate(datasets["test"][1], trainers[model]())
+        (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report["test_metrics"], indent=2))
 
 
 if __name__ == "__main__":
