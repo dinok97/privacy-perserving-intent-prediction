@@ -295,13 +295,18 @@ def publish_depth_run(provider_output, manifest, info, config_hash):
         marker.replace(manifest)
 
 
-def run_geometry(record, runs_root, command_config=None, assumed_width=.825, *, shareable_depth_preview=None):
+def run_geometry(record, runs_root, command_config=None, assumed_width=.825, *,
+                 shareable_depth_preview=None, depth_manifests=None):
     from . import background_depth, segment_background_3d, door_distance_3d
     video = record['video']
     info = record['video_info']
     workspace = record['workspace'] / 'geometry_3d'
     workspace.mkdir(parents=True, exist_ok=True)
-    manifest = ensure_depth_run(video, info, runs_root, workspace, command_config)
+    depth_source_path = runs_root if depth_manifests is None else depth_manifests.get(info['sha256'], runs_root)
+    manifest = ensure_depth_run(video, info, depth_source_path, workspace, command_config)
+    if depth_manifests is not None:
+        # Publish reuse as soon as depth succeeds, even if this track's geometry fails later.
+        depth_manifests[info['sha256']] = manifest
     depth_source = background_depth.source_info(load(manifest))
     scene = load(record['scene'])
     if scene['image_size'] != [info['width'], info['height']]:
