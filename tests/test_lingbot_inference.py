@@ -240,6 +240,44 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'world-to-camera'):
             geometry.select_depth_run(path, {'sha256': 'same'})
 
+    def test_geometry_reuses_one_fresh_depth_export_for_identical_video_bytes(self):
+        from geometry3d import background_depth, door_distance_3d, segment_background_3d
+
+        renamed = self.root / 'renamed.mp4'
+        renamed.write_bytes(self.video.read_bytes())
+        other = self.root / 'other' / self.video.name
+        other.parent.mkdir()
+        other.write_bytes(b'different video')
+        config = self.root / 'local.json'
+        geometry.save(config, {'runtime': 'local'})
+        scene = self.root / 'scene.json'
+        geometry.save(scene, {'image_size': [32, 24]})
+        records = [
+            {'video': video, 'scene': scene, 'workspace': self.output / f'track-{index}',
+             'tracking': self.output / f'track-{index}' / 'tracking',
+             'video_info': {'name': video.name, 'stem': video.stem, 'sha256': geometry.sha(video),
+                            'fps': 12., 'frame_count': 2, 'width': 32, 'height': 24}}
+            for index, video in enumerate((self.video, renamed, other))
+        ]
+
+        def provider(config, path, video, output, log):
+            inference.export_arrays(arrays(), output / video.stem, 2)
+
+        depth_manifests = {}
+        with patch.object(runtime, 'run', side_effect=provider) as run, \
+                patch.object(background_depth, 'process_run') as background, \
+                patch.object(segment_background_3d, 'process_scene'), \
+                patch.object(door_distance_3d, 'main', return_value={}):
+            outputs = [geometry.run_geometry(record, self.root / 'empty-cache', config,
+                                             depth_manifests=depth_manifests)[0]
+                       for record in records]
+        self.assertEqual([call.args[2] for call in run.call_args_list], [self.video, other])
+        manifests = [call.args[0] for call in background.call_args_list]
+        self.assertEqual(manifests[0], manifests[1])
+        self.assertNotEqual(manifests[0], manifests[2])
+        self.assertEqual(len(set(outputs)), 3)
+        self.assertFalse((records[1]['workspace'] / 'geometry_3d/lingbot_run').exists())
+
     def test_partial_provider_manifest_never_becomes_a_cache_entry(self):
         config = self.root / 'local.json'
         geometry.save(config, {'runtime': 'local'})

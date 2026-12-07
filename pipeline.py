@@ -379,7 +379,7 @@ def run_placement(videos, directory, undistort):
 
 
 def run_feature_extractor(record, with_3d=False, runs_root=None, command_config=None, assumed_width=.825,
-                          *, debug=True, shareable_depth_preview=None):
+                          *, debug=True, shareable_depth_preview=None, depth_manifests=None):
     from processing import feature_extractor
     name = record['video'].name
     trajectory = record['trajectory']
@@ -404,7 +404,8 @@ def run_feature_extractor(record, with_3d=False, runs_root=None, command_config=
     if with_3d:
         logger.debug('%s: running 3D geometry', name)
         directory, summary = geometry.run_geometry(record, runs_root, command_config, assumed_width,
-                                                   shareable_depth_preview=shareable_depth_preview)
+                                                   shareable_depth_preview=shareable_depth_preview,
+                                                   depth_manifests=depth_manifests)
         features = geometry.join_geometry(features, geometry.load(trajectory),
                                            geometry.load(directory / 'trajectory_3d.json'), summary)
         features['info']['sources']['depth'] = str(directory / 'ground_geometry.json')
@@ -569,6 +570,7 @@ def run_pipeline(*, source_dir=SOURCE_DIR,
         summary['placement'] = {'directory': str(place['background'].parent), 'reused': place['reused']}
 
         ready = [r for r in records if 'error' not in r]
+        depth_manifests = {} if with_3d else None
         with stage('Feature extraction', len(ready)) as progress:
             for clip_number, record in enumerate(ready, start=1):
                 name = record['video'].name
@@ -578,7 +580,8 @@ def run_pipeline(*, source_dir=SOURCE_DIR,
                 try:
                     summary['clips'].append(run_feature_extractor(
                         record, with_3d, lingbot_runs, lingbot_command_config, assumed_width,
-                        debug=debug or not with_3d, shareable_depth_preview=preview))
+                        debug=debug or not with_3d, shareable_depth_preview=preview,
+                        depth_manifests=depth_manifests))
                 except Exception as error:
                     if fail_fast:
                         raise
