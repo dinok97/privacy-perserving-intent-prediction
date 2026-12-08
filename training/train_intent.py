@@ -310,7 +310,7 @@ def sample_window(clip, horizon, duration, steps, max_gap, *, bounds=None):
                       for index, unavailable in zip(nearest, missing)]
 
 
-def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4", *, bounds=None):
+def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4", *, bounds=None, include_3d=False):
     """Build a fixed-size sequence ending at the requested time before the event."""
     sampled = sample_window(clip, horizon, duration, steps, max_gap, bounds=bounds)
     if sampled is None:
@@ -324,7 +324,10 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
     # so all models see the same clips, time steps and labels and differ only in the fields kept.
     index_of = {id(frame): index for index, frame in enumerate(clip.frames)}
     view = clip.tiers[feature_set]
-    context = dict(flatten_features(view["scene"], "scene_summary"))
+    # Whole-clip 3D estimates in the scene summary are hindsight, so they never enter the model.
+    scene = {key: value for key, value in view["scene"].items() if key != "geometry_3d"}
+    blocks = ("pos", "kin", "pose", "scene_rel", *(("geometry_3d",) if include_3d else ()))
+    context = dict(flatten_features(scene, "scene_summary"))
     context.update(flatten_features(view["track_start"], "track_summary.causal"))
     rows = []
     for core, frame in zip(sequence, frames):
@@ -332,7 +335,7 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
         if frame is not None:
             row.update(context)
             tier_frame = view["frames"][index_of[id(frame)]]
-            for block in ("pos", "kin", "pose", "scene_rel"):
+            for block in blocks:
                 row.update(flatten_features(tier_frame.get(block), block))
             if feature_set == "F0":
                 # The unfiltered baseline also gets the two signals computed from the pixel fields
@@ -376,6 +379,7 @@ def make_datasets(clips, splits, args, feature_set="core4"):
         raise ValueError(f"Unknown feature set: {feature_set}")
     if feature_set in TIERS and any(feature_set not in clip.tiers for clip in clips):
         raise ValueError(f"The {feature_set} files were not loaded; pass tiers including it to load_clips.")
+    include_3d = getattr(args, "include_3d", False)
     windows = {}
     coverage = {}
     for name, indices in splits.items():
@@ -385,7 +389,8 @@ def make_datasets(clips, splits, args, feature_set="core4"):
             clip = clips[index]
             if clip.source_video is not None:
                 sources.add(clip.source_video)
-            sequence = prepare_window(clip, args.horizon, args.window, args.steps, args.max_gap, feature_set)
+            sequence = prepare_window(clip, args.horizon, args.window, args.steps, args.max_gap, feature_set,
+                                      include_3d=include_3d)
             if sequence is not None:
                 retained.append(sequence)
                 labels.append(clip.label)
@@ -407,6 +412,9 @@ def make_datasets(clips, splits, args, feature_set="core4"):
         return datasets, coverage, list(FEATURE_NAMES)
 
     datasets, feature_names = encode_full_features(windows, args.steps)
+    if include_3d and feature_set == "F0" and not any(name.startswith("geometry_3d.") for name in feature_names):
+        raise ValueError("The selected windows have no per-frame 3D features. Run without --include-3d, "
+                         "or export the clips with LingBot depth first.")
     return datasets, coverage, feature_names
 
 
@@ -622,6 +630,9 @@ def main():
                         help="all (default) = core4 and F0-F4; or names and ranges such as F1,F4 / F2-F4 / "
                              "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
                              "privacy tier (needs the *_features_F<n>.json files next to the exports)")
+    parser.add_argument("--include-3d", action="store_true",
+                        help="Add the per-frame LingBot 3D features (geometry_3d) to F0-F4. F1-F4 keep only the "
+                             "3D fields their tier does not strip. Whole-clip 3D estimates are never used.")
     parser.add_argument("--horizon", type=float, default=1.0, help="Seconds before the event")
     parser.add_argument("--window", type=float, default=0.5, help="Seconds of observed motion")
     parser.add_argument("--steps", type=int, default=6, help="Samples in each model input window")
@@ -669,7 +680,7 @@ def main():
             parser.error(f"{variant} saw different clips than {variants[0]}; the models would not be comparable.")
         report = {
             "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
-            "max_gap_s": args.max_gap, "seed": args.seed, "split": coverage, "audit": audit,
+            "max_gap_s": args.max_gap, "seed": args.seed, "include_3d": args.include_3d, "split": coverage, "audit": audit,
             "source_manifest": str(args.source_manifest) if args.source_manifest else None,
             "grouping": "provided" if args.groups_csv else "recording_date", "feature_set": variant,
             "feature_count": len(feature_names),

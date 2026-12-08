@@ -107,7 +107,8 @@ def main():
             if summary["seed"] != seed or summary["horizon_s"] != horizon:
                 raise SystemExit(f"{summary_path} has seed/horizon that do not match the other runs.")
             settings = SimpleNamespace(horizon=horizon, window=summary["window_s"], steps=summary["steps"],
-                                       max_gap=summary["max_gap_s"], seed=seed)
+                                       max_gap=summary["max_gap_s"], seed=seed,
+                                       include_3d=summary.get("include_3d", False))
             datasets, coverage, names = ti.make_datasets(clips, splits, settings, variant)
             if coverage != summary["split"] or [*names, *(n + "_available" for n in names)] != summary["feature_order"]:
                 raise SystemExit(f"{run}: the data or split differs from training (coverage or features changed). "
