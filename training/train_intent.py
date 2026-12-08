@@ -28,7 +28,7 @@ FEATURE_NAMES = (
 # <clip>_features_F<n>.json (see privacy/README.md). core4 is the four-signal baseline.
 TIERS = ("F0", "F1", "F2", "F3", "F4")
 FEATURE_SETS = ("core4", *TIERS)
-HIDDEN = 32
+HIDDEN = 16
 SUPPORTED_SCHEMAS = ("feat-0.3", "feat-0.4")
 LABELS = {"pass": 0, "enter": 1}
 TIME_TOLERANCE = 0.0001  # Exported timestamps are rounded to four decimal places.
