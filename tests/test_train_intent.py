@@ -54,7 +54,7 @@ class TrainWithTiers(unittest.TestCase):
         cls.paths = [write_clip(cls.root, base, date, label, number)
                      for date in DATES for label in ("enter", "pass") for number in (1, 2)]
         cls.clips, cls.audit = ti.load_clips(cls.root, tiers=ti.TIERS)
-        cls.splits = ti.split_clips(cls.clips, SETTINGS.seed)
+        cls.splits = ti.split_clips(cls.clips, seed=42)
 
     @classmethod
     def tearDownClass(cls):
@@ -62,6 +62,16 @@ class TrainWithTiers(unittest.TestCase):
 
     def build(self, variant):
         return ti.make_datasets(self.clips, self.splits, SETTINGS, variant)
+
+    def test_split_membership_is_independent_of_clip_order(self):
+        reversed_clips = list(reversed(self.clips))
+        reversed_splits = ti.split_clips(reversed_clips, seed=42)
+
+        def memberships(clips, splits):
+            return {name: {clips[index].feature_path for index in indices}
+                    for name, indices in splits.items()}
+
+        self.assertEqual(memberships(self.clips, self.splits), memberships(reversed_clips, reversed_splits))
 
     def test_every_clip_has_all_five_tiers(self):
         self.assertEqual(len(self.clips), len(self.paths))

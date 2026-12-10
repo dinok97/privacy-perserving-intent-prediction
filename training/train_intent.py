@@ -29,6 +29,7 @@ FEATURE_NAMES = (
 TIERS = ("F0", "F1", "F2", "F3", "F4")
 FEATURE_SETS = ("core4", *TIERS)
 HIDDEN = 16
+SPLIT_SEED = 42
 SUPPORTED_SCHEMAS = ("feat-0.3", "feat-0.4")
 LABELS = {"pass": 0, "enter": 1}
 TIME_TOLERANCE = 0.0001  # Exported timestamps are rounded to four decimal places.
@@ -347,13 +348,20 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
     return rows
 
 
-def split_clips(clips, seed, holdout_group=None):
+def split_clips(clips, seed=SPLIT_SEED, holdout_group=None):
+    """Split clips reproducibly for a given seed, independent of input ordering."""
     from sklearn.model_selection import StratifiedGroupKFold
 
     labels = np.array([clip.label for clip in clips])
     groups = np.array([clip.group for clip in clips])
     if len(set(groups)) < 3 or len(set(labels)) != 2:
         raise ValueError("At least three recording groups and both classes are required.")
+
+    indices = np.asarray(sorted(
+        range(len(clips)),
+        key=lambda index: (clips[index].group, clips[index].source_video or ("", ""),
+                           str(clips[index].feature_path or ""), clips[index].label),
+    ))
 
     def validation_folds(indices, minimum):
         n = min(5, len(set(groups[indices])))
@@ -362,7 +370,6 @@ def split_clips(clips, seed, holdout_group=None):
         splitter = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=seed)
         return [indices[held] for _, held in splitter.split(indices, labels[indices], groups[indices])]
 
-    indices = np.arange(len(clips))
     if holdout_group is None:
         test, validation, *_ = validation_folds(indices, minimum=3)
     else:
@@ -665,7 +672,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5, help="Epochs without validation improvement before stopping")
     parser.add_argument("--device", default="auto", help="auto (GPU if available), cpu or cuda")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Model training seed; train/validation/test assignment always uses seed 42 for reproducibility")
     parser.add_argument("--dry-run", action="store_true", help="Inspect data and split coverage without fitting a model")
     args = parser.parse_args()
     if not all(np.isfinite(v) and v > 0 for v in (args.horizon, args.window, args.max_gap)):
@@ -690,7 +698,7 @@ def main():
         parser.error(f"{args.source_manifest} not found. Create it with training/match_thesis_videos.py.")
     clips, audit = load_clips(args.data, read_groups(args.groups_csv),
                               source_videos=read_source_videos(args.source_manifest), tiers=tiers)
-    splits = split_clips(clips, args.seed, args.holdout_group)  # one split shared by every feature set
+    splits = split_clips(clips, SPLIT_SEED, args.holdout_group)  # one split shared by every feature set
     reference = None
     for variant in variants:
         datasets, coverage, feature_names = make_datasets(clips, splits, args, variant)
@@ -700,7 +708,8 @@ def main():
             parser.error(f"{variant} saw different clips than {variants[0]}; the models would not be comparable.")
         report = {
             "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
-            "max_gap_s": args.max_gap, "seed": args.seed, "include_3d": args.include_3d, "split": coverage, "audit": audit,
+            "max_gap_s": args.max_gap, "seed": args.seed, "split_seed": SPLIT_SEED,
+            "include_3d": args.include_3d, "split": coverage, "audit": audit,
             "source_manifest": str(args.source_manifest) if args.source_manifest else None,
             "grouping": "provided" if args.groups_csv else "recording_date", "feature_set": variant,
             "feature_count": len(feature_names),

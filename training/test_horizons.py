@@ -93,7 +93,7 @@ def main():
     tiers = tuple(dict.fromkeys(("F0", *(v for v in args.features if v in ti.TIERS))))
     clips, _ = ti.load_clips(args.data, ti.read_groups(args.groups_csv),
                              source_videos=ti.read_source_videos(args.source_manifest), tiers=tiers)
-    splits = ti.split_clips(clips, seed, args.holdout_group)
+    splits = ti.split_clips(clips, ti.SPLIT_SEED, args.holdout_group)
 
     rows = []
     for horizon, folder in runs.items():
@@ -104,7 +104,8 @@ def main():
                 print(f"skip h{horizon:g}/{variant}: no summary.json")
                 continue
             summary = json.loads(summary_path.read_text())
-            if summary["seed"] != seed or summary["horizon_s"] != horizon:
+            if (summary["seed"] != seed or summary.get("split_seed", ti.SPLIT_SEED) != ti.SPLIT_SEED
+                    or summary["horizon_s"] != horizon):
                 raise SystemExit(f"{summary_path} has seed/horizon that do not match the other runs.")
             settings = SimpleNamespace(horizon=horizon, window=summary["window_s"], steps=summary["steps"],
                                        max_gap=summary["max_gap_s"], seed=seed,
