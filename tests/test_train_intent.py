@@ -2,7 +2,7 @@
 
 The clips are real-schema feature files made by the extractor on a synthetic walk, and the
 F1-F4 files are written by privacy/strip_features.py, as the pipeline does. The logistic
-baseline runs everywhere; the GRU and 1D-CNN tests are skipped when PyTorch is not installed.
+baseline runs everywhere; the neural-network tests are skipped when PyTorch is not installed.
 Run: python -m unittest tests.test_train_intent -v
 """
 import copy
@@ -127,9 +127,9 @@ class TrainWithTiers(unittest.TestCase):
         self.assertEqual(ti.parse_feature_sets("F1, F4"), ("F1", "F4"))
         self.assertEqual(ti.parse_feature_sets("F2-F4"), ("F2", "F3", "F4"))
         self.assertEqual(ti.parse_feature_sets("core4,F0-F1"), ("core4", "F0", "F1"))
-        self.assertEqual(ti.parse_models("all"), ("logistic", "gru", "cnn"))
+        self.assertEqual(ti.parse_models("all"), ("logistic", "gru", "lstm", "cnn"))
         self.assertEqual(ti.parse_models("cnn"), ("cnn",))
-        self.assertEqual(ti.parse_models("cnn, gru"), ("gru", "cnn"))
+        self.assertEqual(ti.parse_models("cnn, lstm, gru"), ("gru", "lstm", "cnn"))
         for bad in ("F4-F1", "F5", "F1-core4", ""):
             with self.assertRaises(ValueError):
                 ti.parse_feature_sets(bad)
@@ -156,16 +156,16 @@ class TrainWithTiers(unittest.TestCase):
             self.assertTrue(np.isfinite(probabilities).all(), variant)
 
     @unittest.skipIf(torch is None, "PyTorch is not installed")
-    def test_gru_and_cnn_map_a_window_to_one_logit(self):
+    def test_recurrent_and_cnn_models_map_a_window_to_one_logit(self):
         values = torch.zeros(5, SETTINGS.steps, 9)
-        for build in (ti.build_gru, ti.build_cnn):
+        for build in (ti.build_gru, ti.build_lstm, ti.build_cnn):
             self.assertEqual(tuple(build(9)(values).shape), (5,), build.__name__)
 
     @unittest.skipIf(torch is None, "PyTorch is not installed")
-    def test_gru_and_cnn_train_on_every_feature_set(self):
+    def test_recurrent_and_cnn_models_train_on_every_feature_set(self):
         for variant in ti.FEATURE_SETS:
             model_data, _ = ti.normalize(self.build(variant)[0])
-            for name, train in (("gru", ti.train_gru), ("cnn", ti.train_cnn)):
+            for name, train in (("gru", ti.train_gru), ("lstm", ti.train_lstm), ("cnn", ti.train_cnn)):
                 with tempfile.TemporaryDirectory() as out:
                     probabilities = train(model_data, Path(out), SETTINGS)
                     self.assertTrue((Path(out) / f"{name}.pt").is_file())

@@ -490,6 +490,22 @@ def build_gru(input_size):
     return IntentGRU()
 
 
+def build_lstm(input_size):
+    from torch import nn
+
+    class IntentLSTM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lstm = nn.LSTM(input_size, hidden_size=HIDDEN, batch_first=True)
+            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+
+        def forward(self, values):  # values: (batch, steps, channels)
+            _, (hidden, _) = self.lstm(values)
+            return self.head(hidden[-1]).squeeze(-1)
+
+    return IntentLSTM()
+
+
 def build_cnn(input_size):
     """Two 1D convolutions along time, global average pooling, linear output (as in Jesper, Sec. 4.6.1)."""
     from torch import nn
@@ -513,7 +529,7 @@ def build_cnn(input_size):
 
 
 def train_network(name, build, datasets, output, args):
-    """Shared training loop for the GRU and the 1D-CNN: same data, loss, optimiser and early stopping."""
+    """Shared training loop for the GRU, 1D-CNN, and LSTM: same data, loss, optimiser and early stopping."""
     from copy import deepcopy
     import torch
     from torch import nn
@@ -565,6 +581,10 @@ def train_gru(datasets, output, args):
     return train_network("gru", build_gru, datasets, output, args)
 
 
+def train_lstm(datasets, output, args):
+    return train_network("lstm", build_lstm, datasets, output, args)
+
+
 def train_cnn(datasets, output, args):
     return train_network("cnn", build_cnn, datasets, output, args)
 
@@ -581,7 +601,7 @@ def evaluate(labels, probabilities):
     }
 
 
-MODEL_NAMES = ("logistic", "gru", "cnn")
+MODEL_NAMES = ("logistic", "gru", "lstm", "cnn")
 
 
 def parse_models(spec):
@@ -625,7 +645,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("data/training/intent"),
                         help="Each feature set is written to its own subfolder, e.g. <output>/F2")
     parser.add_argument("--model", type=argument(parse_models), default=MODEL_NAMES, metavar="MODELS",
-                        help="all (default), one of logistic, gru, cnn, or a comma-separated list such as gru,cnn")
+                        help="all (default), one of logistic, gru, lstm, cnn, or a comma-separated list such as gru,lstm")
     parser.add_argument("--features", type=argument(parse_feature_sets), default=FEATURE_SETS, metavar="SETS",
                         help="all (default) = core4 and F0-F4; or names and ranges such as F1,F4 / F2-F4 / "
                              "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
@@ -659,11 +679,11 @@ def main():
         for output in outputs.values():  # check every folder before the first model is trained
             if output.exists() and any(output.iterdir()):
                 parser.error(f"Choose an empty --output directory for this run ({output} is not empty).")
-        if set(models) & {"gru", "cnn"}:
+        if set(models) & {"gru", "lstm", "cnn"}:
             try:
                 import torch  # Check before writing any model files.
             except ImportError:
-                parser.error("Install PyTorch to train the GRU or the 1D-CNN.")
+                parser.error("Install PyTorch to train the GRU, LSTM or 1D-CNN.")
 
     tiers = tuple(dict.fromkeys(("F0", *(variant for variant in variants if variant in TIERS))))
     if args.source_manifest is not None and not args.source_manifest.is_file():
@@ -700,6 +720,7 @@ def main():
         report["test_metrics"] = {}
         trainers = {"logistic": lambda: train_logistic(datasets, output, args.seed),
                     "gru": lambda: train_gru(datasets, output, args),
+                    "lstm": lambda: train_lstm(datasets, output, args),
                     "cnn": lambda: train_cnn(datasets, output, args)}
         for model in models:
             report["test_metrics"][model] = evaluate(datasets["test"][1], trainers[model]())
