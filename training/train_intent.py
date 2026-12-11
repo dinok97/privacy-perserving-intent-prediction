@@ -28,7 +28,8 @@ FEATURE_NAMES = (
 # <clip>_features_F<n>.json (see privacy/README.md). core4 is the four-signal baseline.
 TIERS = ("F0", "F1", "F2", "F3", "F4")
 FEATURE_SETS = ("core4", *TIERS)
-HIDDEN = 32
+HIDDEN = 16
+SPLIT_SEED = 42
 SUPPORTED_SCHEMAS = ("feat-0.3", "feat-0.4")
 LABELS = {"pass": 0, "enter": 1}
 TIME_TOLERANCE = 0.0001  # Exported timestamps are rounded to four decimal places.
@@ -310,7 +311,7 @@ def sample_window(clip, horizon, duration, steps, max_gap, *, bounds=None):
                       for index, unavailable in zip(nearest, missing)]
 
 
-def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4", *, bounds=None):
+def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4", *, bounds=None, include_3d=False):
     """Build a fixed-size sequence ending at the requested time before the event."""
     sampled = sample_window(clip, horizon, duration, steps, max_gap, bounds=bounds)
     if sampled is None:
@@ -324,7 +325,10 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
     # so all models see the same clips, time steps and labels and differ only in the fields kept.
     index_of = {id(frame): index for index, frame in enumerate(clip.frames)}
     view = clip.tiers[feature_set]
-    context = dict(flatten_features(view["scene"], "scene_summary"))
+    # Whole-clip 3D estimates in the scene summary are hindsight, so they never enter the model.
+    scene = {key: value for key, value in view["scene"].items() if key != "geometry_3d"}
+    blocks = ("pos", "kin", "pose", "scene_rel", *(("geometry_3d",) if include_3d else ()))
+    context = dict(flatten_features(scene, "scene_summary"))
     context.update(flatten_features(view["track_start"], "track_summary.causal"))
     rows = []
     for core, frame in zip(sequence, frames):
@@ -332,7 +336,7 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
         if frame is not None:
             row.update(context)
             tier_frame = view["frames"][index_of[id(frame)]]
-            for block in ("pos", "kin", "pose", "scene_rel"):
+            for block in blocks:
                 row.update(flatten_features(tier_frame.get(block), block))
             if feature_set == "F0":
                 # The unfiltered baseline also gets the two signals computed from the pixel fields
@@ -344,13 +348,20 @@ def prepare_window(clip, horizon, duration, steps, max_gap, feature_set="core4",
     return rows
 
 
-def split_clips(clips, seed, holdout_group=None):
+def split_clips(clips, seed=SPLIT_SEED, holdout_group=None):
+    """Split clips reproducibly for a given seed, independent of input ordering."""
     from sklearn.model_selection import StratifiedGroupKFold
 
     labels = np.array([clip.label for clip in clips])
     groups = np.array([clip.group for clip in clips])
     if len(set(groups)) < 3 or len(set(labels)) != 2:
         raise ValueError("At least three recording groups and both classes are required.")
+
+    indices = np.asarray(sorted(
+        range(len(clips)),
+        key=lambda index: (clips[index].group, clips[index].source_video or ("", ""),
+                           str(clips[index].feature_path or ""), clips[index].label),
+    ))
 
     def validation_folds(indices, minimum):
         n = min(5, len(set(groups[indices])))
@@ -359,7 +370,6 @@ def split_clips(clips, seed, holdout_group=None):
         splitter = StratifiedGroupKFold(n_splits=n, shuffle=True, random_state=seed)
         return [indices[held] for _, held in splitter.split(indices, labels[indices], groups[indices])]
 
-    indices = np.arange(len(clips))
     if holdout_group is None:
         test, validation, *_ = validation_folds(indices, minimum=3)
     else:
@@ -376,6 +386,7 @@ def make_datasets(clips, splits, args, feature_set="core4"):
         raise ValueError(f"Unknown feature set: {feature_set}")
     if feature_set in TIERS and any(feature_set not in clip.tiers for clip in clips):
         raise ValueError(f"The {feature_set} files were not loaded; pass tiers including it to load_clips.")
+    include_3d = getattr(args, "include_3d", False)
     windows = {}
     coverage = {}
     for name, indices in splits.items():
@@ -385,7 +396,8 @@ def make_datasets(clips, splits, args, feature_set="core4"):
             clip = clips[index]
             if clip.source_video is not None:
                 sources.add(clip.source_video)
-            sequence = prepare_window(clip, args.horizon, args.window, args.steps, args.max_gap, feature_set)
+            sequence = prepare_window(clip, args.horizon, args.window, args.steps, args.max_gap, feature_set,
+                                      include_3d=include_3d)
             if sequence is not None:
                 retained.append(sequence)
                 labels.append(clip.label)
@@ -407,6 +419,9 @@ def make_datasets(clips, splits, args, feature_set="core4"):
         return datasets, coverage, list(FEATURE_NAMES)
 
     datasets, feature_names = encode_full_features(windows, args.steps)
+    if include_3d and feature_set == "F0" and not any(name.startswith("geometry_3d.") for name in feature_names):
+        raise ValueError("The selected windows have no per-frame 3D features. Run without --include-3d, "
+                         "or export the clips with LingBot depth first.")
     return datasets, coverage, feature_names
 
 
@@ -482,6 +497,22 @@ def build_gru(input_size):
     return IntentGRU()
 
 
+def build_lstm(input_size):
+    from torch import nn
+
+    class IntentLSTM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lstm = nn.LSTM(input_size, hidden_size=HIDDEN, batch_first=True)
+            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+
+        def forward(self, values):  # values: (batch, steps, channels)
+            _, (hidden, _) = self.lstm(values)
+            return self.head(hidden[-1]).squeeze(-1)
+
+    return IntentLSTM()
+
+
 def build_cnn(input_size):
     """Two 1D convolutions along time, global average pooling, linear output (as in Jesper, Sec. 4.6.1)."""
     from torch import nn
@@ -505,7 +536,7 @@ def build_cnn(input_size):
 
 
 def train_network(name, build, datasets, output, args):
-    """Shared training loop for the GRU and the 1D-CNN: same data, loss, optimiser and early stopping."""
+    """Shared training loop for the GRU, 1D-CNN, and LSTM: same data, loss, optimiser and early stopping."""
     from copy import deepcopy
     import torch
     from torch import nn
@@ -557,6 +588,10 @@ def train_gru(datasets, output, args):
     return train_network("gru", build_gru, datasets, output, args)
 
 
+def train_lstm(datasets, output, args):
+    return train_network("lstm", build_lstm, datasets, output, args)
+
+
 def train_cnn(datasets, output, args):
     return train_network("cnn", build_cnn, datasets, output, args)
 
@@ -573,7 +608,7 @@ def evaluate(labels, probabilities):
     }
 
 
-MODEL_NAMES = ("logistic", "gru", "cnn")
+MODEL_NAMES = ("logistic", "gru", "lstm", "cnn")
 
 
 def parse_models(spec):
@@ -617,11 +652,14 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("data/training/intent"),
                         help="Each feature set is written to its own subfolder, e.g. <output>/F2")
     parser.add_argument("--model", type=argument(parse_models), default=MODEL_NAMES, metavar="MODELS",
-                        help="all (default), one of logistic, gru, cnn, or a comma-separated list such as gru,cnn")
+                        help="all (default), one of logistic, gru, lstm, cnn, or a comma-separated list such as gru,lstm")
     parser.add_argument("--features", type=argument(parse_feature_sets), default=FEATURE_SETS, metavar="SETS",
                         help="all (default) = core4 and F0-F4; or names and ranges such as F1,F4 / F2-F4 / "
                              "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
                              "privacy tier (needs the *_features_F<n>.json files next to the exports)")
+    parser.add_argument("--include-3d", action="store_true",
+                        help="Add the per-frame LingBot 3D features (geometry_3d) to F0-F4. F1-F4 keep only the "
+                             "3D fields their tier does not strip. Whole-clip 3D estimates are never used.")
     parser.add_argument("--horizon", type=float, default=1.0, help="Seconds before the event")
     parser.add_argument("--window", type=float, default=0.5, help="Seconds of observed motion")
     parser.add_argument("--steps", type=int, default=6, help="Samples in each model input window")
@@ -634,7 +672,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5, help="Epochs without validation improvement before stopping")
     parser.add_argument("--device", default="auto", help="auto (GPU if available), cpu or cuda")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Model training seed; train/validation/test assignment always uses seed 42 for reproducibility")
     parser.add_argument("--dry-run", action="store_true", help="Inspect data and split coverage without fitting a model")
     args = parser.parse_args()
     if not all(np.isfinite(v) and v > 0 for v in (args.horizon, args.window, args.max_gap)):
@@ -648,18 +687,18 @@ def main():
         for output in outputs.values():  # check every folder before the first model is trained
             if output.exists() and any(output.iterdir()):
                 parser.error(f"Choose an empty --output directory for this run ({output} is not empty).")
-        if set(models) & {"gru", "cnn"}:
+        if set(models) & {"gru", "lstm", "cnn"}:
             try:
                 import torch  # Check before writing any model files.
             except ImportError:
-                parser.error("Install PyTorch to train the GRU or the 1D-CNN.")
+                parser.error("Install PyTorch to train the GRU, LSTM or 1D-CNN.")
 
     tiers = tuple(dict.fromkeys(("F0", *(variant for variant in variants if variant in TIERS))))
     if args.source_manifest is not None and not args.source_manifest.is_file():
         parser.error(f"{args.source_manifest} not found. Create it with training/match_thesis_videos.py.")
     clips, audit = load_clips(args.data, read_groups(args.groups_csv),
                               source_videos=read_source_videos(args.source_manifest), tiers=tiers)
-    splits = split_clips(clips, args.seed, args.holdout_group)  # one split shared by every feature set
+    splits = split_clips(clips, SPLIT_SEED, args.holdout_group)  # one split shared by every feature set
     reference = None
     for variant in variants:
         datasets, coverage, feature_names = make_datasets(clips, splits, args, variant)
@@ -669,7 +708,8 @@ def main():
             parser.error(f"{variant} saw different clips than {variants[0]}; the models would not be comparable.")
         report = {
             "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
-            "max_gap_s": args.max_gap, "seed": args.seed, "split": coverage, "audit": audit,
+            "max_gap_s": args.max_gap, "seed": args.seed, "split_seed": SPLIT_SEED,
+            "include_3d": args.include_3d, "split": coverage, "audit": audit,
             "source_manifest": str(args.source_manifest) if args.source_manifest else None,
             "grouping": "provided" if args.groups_csv else "recording_date", "feature_set": variant,
             "feature_count": len(feature_names),
@@ -689,6 +729,7 @@ def main():
         report["test_metrics"] = {}
         trainers = {"logistic": lambda: train_logistic(datasets, output, args.seed),
                     "gru": lambda: train_gru(datasets, output, args),
+                    "lstm": lambda: train_lstm(datasets, output, args),
                     "cnn": lambda: train_cnn(datasets, output, args)}
         for model in models:
             report["test_metrics"][model] = evaluate(datasets["test"][1], trainers[model]())
