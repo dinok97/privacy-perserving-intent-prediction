@@ -105,8 +105,8 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
         document = json.loads(path.read_text(encoding="utf-8"))
         info = document["info"]
         folder = path.relative_to(root).parts[0]
-        clip_name = info.get("clip") or path.stem.removesuffix("_features")
-        source_video = source_video_key(folder, clip_name)
+        clip_stem = Path(info.get("clip")).stem or path.stem.removesuffix("_features")
+        source_video = source_video_key(folder, clip_stem)
         if source_videos is not None and source_video not in source_videos:
             audit["feature_files_outside_source_cohort"] += 1
             continue
