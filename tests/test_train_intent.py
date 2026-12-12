@@ -123,7 +123,8 @@ class TrainWithTiers(unittest.TestCase):
 
     def test_source_manifest_limits_the_clips_to_the_listed_videos(self):
         manifest = Path(self.temp.name) / "manifest.json"
-        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4")]
+        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4"),
+                  ("enter", f"{DATES[5]}_cam_enter_missing.mp4")]
         manifest.write_text(json.dumps({"clips": [{"source_label": label, "source_filename": name}
                                                   for label, name in videos]}), encoding="utf-8")
         clips, audit = ti.load_clips(self.root, source_videos=ti.read_source_videos(manifest), tiers=ti.TIERS)
@@ -131,6 +132,9 @@ class TrainWithTiers(unittest.TestCase):
                          {("enter", f"{DATES[0]}_cam_enter"), ("pass", f"{DATES[1]}_cam_pass")})
         self.assertEqual(len(clips), 4)  # two numbered tracks per source video
         self.assertEqual(audit["feature_files_outside_source_cohort"], len(self.paths) - 4)
+        self.assertEqual(audit["source_videos_without_features_exported"], 1)
+        self.assertEqual(audit["missing_source_videos"],
+                         [["enter", f"{DATES[5]}_cam_enter_missing"]])
 
     def test_selecting_feature_sets_and_models(self):
         self.assertEqual(ti.parse_feature_sets("all"), ti.FEATURE_SETS)

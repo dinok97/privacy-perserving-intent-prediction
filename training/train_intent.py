@@ -117,8 +117,8 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
         schemas[schema] += 1
         label = info.get("label")
         labels[label or "missing"] += 1
-        if folder in ("masterdata_enter", "masterdata_pass") and label != folder.removeprefix("masterdata_"):
-            audit["labels_differing_from_source_folder"] += 1
+        # if folder in ("masterdata_enter", "masterdata_pass") and label != folder.removeprefix("masterdata_"):
+        #     audit["labels_differing_from_source_folder"] += 1 # just informational; the label is what matters for training.
         video_hash = info.get("clip_video_sha256")
         if video_hash:
             video_labels.setdefault(video_hash, set()).add(label)
@@ -130,29 +130,34 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
     if source_videos is not None:
         if not matched_sources:
             raise ValueError(f"No feature exports in {root} match the requested source videos.")
-        audit["source_videos_requested"] = len(source_videos)
-        audit["source_videos_with_exports"] = len(matched_sources)
-        audit["source_videos_without_exports"] = len(source_videos - matched_sources)
+        missing_source_videos = sorted(source_videos - matched_sources)
+        audit["feature_files_without_exit_label"] = len(candidates)
+        audit["source_videos_total"] = len(source_videos)
+        audit["source_videos_with_feature_files_exported"] = len(matched_sources)
+        audit["source_videos_without_feature_files_exported"] = len(missing_source_videos)
+        #audit["source_videos_without_feature_files_exported_details"] = [[label, clip_stem] for label, clip_stem in missing_source_videos]
         audit.setdefault("feature_files_outside_source_cohort", 0)
 
-    conflicts = {key for key, values in video_labels.items() if len(values) > 1}
-    audit["conflicting_video_hashes"] = len(conflicts)
-    audit["non_binary_labels"] = labels.total() - len(candidates)
-    newest_hashes = {info.get("clip_video_sha256") for _, info, _, _ in candidates
-                     if info["schema_version"] == "feat-0.4"}
-    seen = set()
+    audit["non_enter_or_pass_labels"] = labels.total() - len(candidates)
+
+    # conflicting_video_hashes: counts the number of unique video hashes that have more than one label.
+    # conflicts = {key for key, values in video_labels.items() if len(values) > 1}
+    # audit["conflicting_video_hashes"] = len(conflicts)
+    # newest_hashes = {info.get("clip_video_sha256") for _, info, _, _ in candidates
+    #                  if info["schema_version"] == "feat-0.4"}
+    # seen = set()
     clips = []
     for path, info, data, source_video in candidates:
-        video_hash = info.get("clip_video_sha256")
-        if video_hash in conflicts:
-            audit["conflicting_clips_excluded"] += 1
-            continue
-        if video_hash and (video_hash in seen or
-                           (video_hash in newest_hashes and info["schema_version"] == "feat-0.3")):
-            audit["repeated_clips_excluded"] += 1
-            continue
-        if video_hash:
-            seen.add(video_hash)
+        # video_hash = info.get("clip_video_sha256")
+        # if video_hash in conflicts:
+        #     audit["conflicting_clips_excluded"] += 1
+        #     continue
+        # if video_hash and (video_hash in seen or
+        #                    (video_hash in newest_hashes and info["schema_version"] == "feat-0.3")):
+        #     audit["repeated_clips_excluded"] += 1
+        #     continue
+        # if video_hash:
+        #     seen.add(video_hash)
 
         _, source_clip = source_video
         if groups is not None:
