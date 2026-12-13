@@ -83,7 +83,8 @@ def main():
     parser.add_argument("--features", type=ti.argument(ti.parse_feature_sets), default=ti.FEATURE_SETS,
                         metavar="SETS")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--output", type=Path, help="CSV path (default: <runs>/test_results.csv)")
+    parser.add_argument("--output-dir", type=Path, default=Path("results"),
+                        help="Folder for the results, one <model>_test_results.csv per model (default: result)")
     args = parser.parse_args()
     wanted = None if args.horizons is None else [float(v) for v in args.horizons.split(",")]
     runs = horizon_dirs(args.runs, wanted)
@@ -137,12 +138,14 @@ def main():
 
     if not rows:
         raise SystemExit("No trained models found to score.")
-    output = args.output or args.runs / "test_results.csv"
-    with output.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    print("Wrote", output)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for model in dict.fromkeys(row["model"] for row in rows):
+        output = args.output_dir / f"{model}_test_results.csv"
+        with output.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(row for row in rows if row["model"] == model)
+        print("Wrote", output)
 
 
 if __name__ == "__main__":
