@@ -55,7 +55,8 @@ def predict(model, run, datasets, device):
     if checkpoint["hidden_size"] != ti.HIDDEN:
         raise SystemExit(f"{run / (model + '.pt')} was trained with hidden size {checkpoint['hidden_size']} "
                          f"but train_intent.py now has HIDDEN = {ti.HIDDEN}.")
-    network = (ti.build_gru if model == "gru" else ti.build_cnn)(checkpoint["input_size"]).to(device)
+    builders = {"gru": ti.build_gru, "lstm": ti.build_lstm, "cnn": ti.build_cnn}
+    network = builders[model](checkpoint["input_size"]).to(device)
     network.load_state_dict(checkpoint["state_dict"])
     network.eval()
     with torch.no_grad():

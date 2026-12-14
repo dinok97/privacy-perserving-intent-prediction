@@ -36,8 +36,11 @@
 *.synctex.gz
 
 # Python environments and caches; source packages remain visible to Git.
-.venv/
+.venv*/
 __pycache__/
 *.pyc
 .DS_Store
 __MACOSX/
+
+# runs directory for training runs and experiments.
+runs/
