@@ -2,7 +2,7 @@
 
 The clips are real-schema feature files made by the extractor on a synthetic walk, and the
 F1-F4 files are written by privacy/strip_features.py, as the pipeline does. The logistic
-baseline runs everywhere; the GRU and 1D-CNN tests are skipped when PyTorch is not installed.
+baseline runs everywhere; the neural-network tests are skipped when PyTorch is not installed.
 Run: python -m unittest tests.test_train_intent -v
 """
 import copy
@@ -54,7 +54,7 @@ class TrainWithTiers(unittest.TestCase):
         cls.paths = [write_clip(cls.root, base, date, label, number)
                      for date in DATES for label in ("enter", "pass") for number in (1, 2)]
         cls.clips, cls.audit = ti.load_clips(cls.root, tiers=ti.TIERS)
-        cls.splits = ti.split_clips(cls.clips, SETTINGS.seed)
+        cls.splits = ti.split_clips(cls.clips, seed=42)
 
     @classmethod
     def tearDownClass(cls):
@@ -62,6 +62,16 @@ class TrainWithTiers(unittest.TestCase):
 
     def build(self, variant):
         return ti.make_datasets(self.clips, self.splits, SETTINGS, variant)
+
+    def test_split_membership_is_independent_of_clip_order(self):
+        reversed_clips = list(reversed(self.clips))
+        reversed_splits = ti.split_clips(reversed_clips, seed=42)
+
+        def memberships(clips, splits):
+            return {name: {clips[index].feature_path for index in indices}
+                    for name, indices in splits.items()}
+
+        self.assertEqual(memberships(self.clips, self.splits), memberships(reversed_clips, reversed_splits))
 
     def test_every_clip_has_all_five_tiers(self):
         self.assertEqual(len(self.clips), len(self.paths))
@@ -113,7 +123,8 @@ class TrainWithTiers(unittest.TestCase):
 
     def test_source_manifest_limits_the_clips_to_the_listed_videos(self):
         manifest = Path(self.temp.name) / "manifest.json"
-        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4")]
+        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4"),
+                  ("enter", f"{DATES[5]}_cam_enter_missing.mp4")]
         manifest.write_text(json.dumps({"clips": [{"source_label": label, "source_filename": name}
                                                   for label, name in videos]}), encoding="utf-8")
         clips, audit = ti.load_clips(self.root, source_videos=ti.read_source_videos(manifest), tiers=ti.TIERS)
@@ -121,15 +132,18 @@ class TrainWithTiers(unittest.TestCase):
                          {("enter", f"{DATES[0]}_cam_enter"), ("pass", f"{DATES[1]}_cam_pass")})
         self.assertEqual(len(clips), 4)  # two numbered tracks per source video
         self.assertEqual(audit["feature_files_outside_source_cohort"], len(self.paths) - 4)
+        self.assertEqual(audit["source_videos_without_features_exported"], 1)
+        self.assertEqual(audit["missing_source_videos"],
+                         [["enter", f"{DATES[5]}_cam_enter_missing"]])
 
     def test_selecting_feature_sets_and_models(self):
         self.assertEqual(ti.parse_feature_sets("all"), ti.FEATURE_SETS)
         self.assertEqual(ti.parse_feature_sets("F1, F4"), ("F1", "F4"))
         self.assertEqual(ti.parse_feature_sets("F2-F4"), ("F2", "F3", "F4"))
         self.assertEqual(ti.parse_feature_sets("core4,F0-F1"), ("core4", "F0", "F1"))
-        self.assertEqual(ti.parse_models("all"), ("logistic", "gru", "cnn"))
+        self.assertEqual(ti.parse_models("all"), ("logistic", "gru", "lstm", "cnn"))
         self.assertEqual(ti.parse_models("cnn"), ("cnn",))
-        self.assertEqual(ti.parse_models("cnn, gru"), ("gru", "cnn"))
+        self.assertEqual(ti.parse_models("cnn, lstm, gru"), ("gru", "lstm", "cnn"))
         for bad in ("F4-F1", "F5", "F1-core4", ""):
             with self.assertRaises(ValueError):
                 ti.parse_feature_sets(bad)
@@ -156,16 +170,16 @@ class TrainWithTiers(unittest.TestCase):
             self.assertTrue(np.isfinite(probabilities).all(), variant)
 
     @unittest.skipIf(torch is None, "PyTorch is not installed")
-    def test_gru_and_cnn_map_a_window_to_one_logit(self):
+    def test_recurrent_and_cnn_models_map_a_window_to_one_logit(self):
         values = torch.zeros(5, SETTINGS.steps, 9)
-        for build in (ti.build_gru, ti.build_cnn):
+        for build in (ti.build_gru, ti.build_lstm, ti.build_cnn):
             self.assertEqual(tuple(build(9)(values).shape), (5,), build.__name__)
 
     @unittest.skipIf(torch is None, "PyTorch is not installed")
-    def test_gru_and_cnn_train_on_every_feature_set(self):
+    def test_recurrent_and_cnn_models_train_on_every_feature_set(self):
         for variant in ti.FEATURE_SETS:
             model_data, _ = ti.normalize(self.build(variant)[0])
-            for name, train in (("gru", ti.train_gru), ("cnn", ti.train_cnn)):
+            for name, train in (("gru", ti.train_gru), ("lstm", ti.train_lstm), ("cnn", ti.train_cnn)):
                 with tempfile.TemporaryDirectory() as out:
                     probabilities = train(model_data, Path(out), SETTINGS)
                     self.assertTrue((Path(out) / f"{name}.pt").is_file())
