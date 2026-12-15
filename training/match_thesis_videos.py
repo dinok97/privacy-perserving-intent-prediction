@@ -11,11 +11,13 @@ MASTERDATA_FOLDERS = {"masterdata_enter": "enter", "masterdata_pass": "pass"}
 INPUT_LINE = re.compile(r"\|\s*pipeline\s*\|\s*input:\s+(?P<path>.+?)\s*$", re.IGNORECASE)
 VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".m4v")
 TRACK_SUFFIX = re.compile(r"(_(?:enter|pass|exit))_\d+$")
+# the fisheye step tracks <video>_undistorted.mp4, so the exports carry that name; the logs list the original video
+UNDISTORTED = re.compile(r"_undistorted(?=$|_(?:enter|pass|exit)_\d+$)")
 
 
 def source_video_key(folder: str, clip_stem: str) -> tuple[str, str]:
     """Use the source folder label and original stem, regardless of tracker label."""
-    return MASTERDATA_FOLDERS.get(folder, folder), TRACK_SUFFIX.sub(r"\1", clip_stem)
+    return MASTERDATA_FOLDERS.get(folder, folder), TRACK_SUFFIX.sub(r"\1", UNDISTORTED.sub("", clip_stem))
 
 
 def find_logs(data: Path) -> list[Path]:

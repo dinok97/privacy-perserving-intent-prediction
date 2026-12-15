@@ -165,9 +165,10 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
                 raise ValueError(f"No group for {source_clip!r} in the groups CSV")
             group = groups[source_clip]
         else:
-            date = re.match(r"^(\d{8})_", source_clip)
+            # the first 8-digit date, at the start or after an underscore: 20251022_x, motion_20260605_131200_4s
+            date = re.search(r"(?:^|_)(\d{8})(?:_|$)", source_clip)
             if date is None:
-                raise ValueError(f"No recording date in {source_clip!r}. Supply --groups-csv.")
+                raise ValueError(f"No recording date (YYYYMMDD) in {source_clip!r}. Supply --groups-csv.")
             group = date[1]
         scene = data.get("scene_summary", {})
         target = scene.get("target", {})
