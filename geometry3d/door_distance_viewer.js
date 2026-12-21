@@ -21,7 +21,7 @@
     });
     return { factor: median(factors), candidates, factors, assumedWidth, reference };
   }
-  const scaleValue = (value, factor) => value === null ? null : value * factor;
+  const scaleValue = (value, factor) => value === null || factor === null ? null : value * factor;
   const scaleCoordinates = (values, factor) => values.map(v => scaleValue(v, factor));
   const api = { median, estimateScale, scaleValue, scaleCoordinates };
   root.DoorMeasurements = api;
@@ -38,15 +38,19 @@
     let timer = null;
     let displayFactor = 1;
     let lastUnit = 'model';
-    let currentScale = estimateScale(data.calibration, Number(width.value), reference.value);
+    let currentScale = null;
+    const hasMetricScale = data.calibration.metres_per_model_unit !== null;
+    const readScale = () => hasMetricScale ?
+      estimateScale(data.calibration, Number(width.value), reference.value) : null;
+    const measurementDoors = [...data.doors, ...(data.skippedDoors || [])];
 
     function table(row) {
       document.getElementById('values').replaceChildren();
-      data.doors.forEach(door => {
+      measurementDoors.forEach(door => {
         const tr = document.createElement('tr');
         const name = document.createElement('td');
         name.textContent = door.name;
-        name.style.color = door.colour;
+        if (door.colour) name.style.color = door.colour;
         tr.append(name);
         [row.distances[door.id], row.closure_rates[door.id]].forEach(value => {
           const td = document.createElement('td');
@@ -65,7 +69,7 @@
       document.getElementById('status').textContent = row.valid_3d ?
         'Track ' + row.track_id + ': ' + row.contact_source.replaceAll('_', ' ') +
           (row.contact_on_floor_label ? '' : ' (outside segmented floor; plane extrapolation)') :
-        (row.detected ? 'Person detected; feet are cropped or unobserved. 3D distance unavailable.' :
+        (row.detected ? 'Person detected; no valid 3D ground contact.' :
           'No person detected. 3D distance unavailable.');
       table(row);
       const p = row.point_ground;
@@ -78,6 +82,11 @@
     }
     function scaleEvidence() {
       const scale = currentScale;
+      if (scale === null) {
+        document.getElementById('scale-note').textContent =
+          'No uncropped door supports metre calibration. Measurements use LingBot model units.';
+        return;
+      }
       const selected = scale.candidates.map(c => c.door_id);
       const names = scale.candidates.map(c => c.name).join(', ');
       document.getElementById('scale-note').textContent =
@@ -104,7 +113,7 @@
     }
     function applyUnits() {
       try {
-        currentScale = estimateScale(data.calibration, Number(width.value), reference.value);
+        currentScale = readScale();
       } catch (error) {
         document.getElementById('scale-error').textContent = error.message;
         width.setAttribute('aria-invalid', 'true');
@@ -114,7 +123,7 @@
       width.removeAttribute('aria-invalid');
       document.getElementById('scale-error').textContent = '';
       lastUnit = units.value;
-      const metric = units.value === 'metres';
+      const metric = currentScale !== null && units.value === 'metres';
       displayFactor = metric ? currentScale.factor : 1;
       const unit = metric ? 'estimated m' : 'model units';
       document.getElementById('distance-heading').textContent = '3D distance (' + unit + ')';
@@ -163,19 +172,21 @@
     });
     document.getElementById('download-current').addEventListener('click', () => {
       let calibration;
-      try { calibration = estimateScale(data.calibration, Number(width.value), reference.value); }
+      try { calibration = readScale(); }
       catch (_) { applyUnits(); return; }
+      const factor = calibration?.factor ?? null;
       const fields = ['frame_index', 't', 'track_id', 'valid_3d', 'assumed_door_leaf_width_m',
         'metres_per_model_unit', 'scale_reference'];
-      data.doors.forEach(d => fields.push('distance_3d_' + d.id + '_model_units',
+      measurementDoors.forEach(d => fields.push('distance_3d_' + d.id + '_model_units',
         'distance_3d_' + d.id + '_estimated_m', 'closure_rate_3d_' + d.id + '_model_units_per_s',
         'closure_rate_3d_' + d.id + '_estimated_m_per_s'));
       const csv = [fields.join(',')];
       data.rows.forEach(row => {
         const values = [row.frame_index, row.t, row.track_id, row.valid_3d,
-          calibration.assumedWidth, calibration.factor, calibration.reference];
-        data.doors.forEach(d => values.push(row.distances[d.id], scaleValue(row.distances[d.id], calibration.factor),
-          row.closure_rates[d.id], scaleValue(row.closure_rates[d.id], calibration.factor)));
+          calibration?.assumedWidth ?? data.calibration.assumed_door_leaf_width_m, factor,
+          calibration?.reference ?? null];
+        measurementDoors.forEach(d => values.push(row.distances[d.id], scaleValue(row.distances[d.id], factor),
+          row.closure_rates[d.id], scaleValue(row.closure_rates[d.id], factor)));
         csv.push(values.map(v => v === null ? '' : String(v)).join(','));
       });
       const url = URL.createObjectURL(new Blob([csv.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' }));

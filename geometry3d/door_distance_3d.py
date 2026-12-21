@@ -91,6 +91,10 @@ def nearest_on_segment(point, segment):
     return a + t * ab
 
 
+def scale_value(value, factor):
+    return value * factor if value is not None and factor is not None else None
+
+
 def metric_calibration(doors, assumed_width):
     """One global scale from assumed door-leaf widths, with cropped support explicit."""
     if not np.isfinite(assumed_width) or assumed_width <= 0:
@@ -108,20 +112,21 @@ def metric_calibration(doors, assumed_width):
             'included_by_default': not door['boundary_cropped'],
             'implied_metres_per_model_unit': float(assumed_width / width)})
     usable = [c for c in candidates if c['included_by_default']]
-    if not usable:
-        raise ValueError('No uncropped door is available for the default metric scale')
     factors = [c['implied_metres_per_model_unit'] for c in usable]
-    factor = float(np.median(factors))
-    return {'status': 'assumption_based_estimated_metres_not_measured_calibration',
+    factor = float(np.median(factors)) if factors else None
+    status = ('assumption_based_estimated_metres_not_measured_calibration' if factors
+              else 'unavailable_no_uncropped_door')
+    return {'status': status,
         'assumed_door_leaf_width_m': float(assumed_width),
-        'metres_per_model_unit': factor, 'default_reference': 'uncropped_median',
+        'metres_per_model_unit': factor, 'default_reference': 'uncropped_median' if factors else None,
         'reference_door_ids': [c['door_id'] for c in usable], 'candidates': candidates,
         'method': 'Median of assumed physical leaf width / reconstructed floor-level panel span '
                   'for uncropped doors; apply this one factor to every 3D coordinate, distance and rate.',
         'width_estimate': 'The existing door segment spans the 1st–99th percentiles of the '
                           'visible panel cloud along its fitted floor-intersection direction.',
-        'reference_factor_range': [float(min(factors)), float(max(factors))],
-        'reference_factor_spread_fraction_of_median': float((max(factors) - min(factors)) / factor),
+        'reference_factor_range': [float(min(factors)), float(max(factors))] if factors else None,
+        'reference_factor_spread_fraction_of_median':
+            float((max(factors) - min(factors)) / factor) if factors else None,
         'factor_range_interpretation': 'Disagreement between door-based scales; not a confidence interval.',
         'width_reference': {'source': DOOR_WIDTH_SOURCE, 'accessed_date': '2026-10-19',
             'door_leaf_widths_m': {'M8': .725, 'M9': .825, 'M10': .925},
@@ -149,23 +154,31 @@ def build_doors(scene, xyz, stable, instance_ids, intrinsic, normal, offset,
         'status': 'image_reference_only_not_a_measured_doorway',
         'interpretation': 'Distance to the floor hit of the original bottom-centre pixel. '
                           'Physical doorway position, width and crossing time are not known.'}]
+    skipped_doors = []
     for obj in scene['objects']:
         if obj['label'] != 'door':
             continue
         instance = obj['instance_id']
         points = xyz[(instance_ids == instance) & stable]
+        door_info = {'id': f'door_{instance}', 'name': f'Door {instance}',
+                     'segmentation_instance_id': instance, 'stable_support_points': len(points)}
         if len(points) < 20:
-            raise ValueError(f'Door {instance}: insufficient stable 3D support')
+            skipped_doors.append({**door_info, 'reason': 'insufficient_stable_3d_support'})
+            continue
         centre = points.mean(axis=0)
         door_normal = np.linalg.svd(points - centre, full_matrices=False)[2][-1]
         door_offset = float(-door_normal @ centre)
         direction = np.cross(normal, door_normal)
         if np.linalg.norm(direction) < .1:
-            raise ValueError(f'Door {instance}: door and floor planes nearly parallel')
+            skipped_doors.append({**door_info, 'reason': 'door_and_floor_planes_nearly_parallel'})
+            continue
         direction /= np.linalg.norm(direction)
         origin = np.linalg.lstsq(np.vstack([normal, door_normal]),
                                 [-offset, -door_offset], rcond=None)[0]
         low, high = np.quantile((points - origin) @ direction, [.01, .99])
+        if high - low <= 1e-8:
+            skipped_doors.append({**door_info, 'reason': 'invalid_reconstructed_width'})
+            continue
         segment = origin + np.array([low, high])[:, None] * direction
         vertices = np.asarray(obj['polygon'])
         cropped = bool(np.any(vertices[:, 0] <= .5) or np.any(vertices[:, 0] >= width - 1.5)
@@ -184,7 +197,7 @@ def build_doors(scene, xyz, stable, instance_ids, intrinsic, normal, offset,
             'interpretation': 'Intersection of fitted door-panel and floor planes; endpoints '
                               'span the 1st–99th percentiles of visible support along the line. '
                               'Open leaves and cropped doors can differ from the real threshold.'})
-    return doors, main_point
+    return doors, main_point, skipped_doors
 
 
 def contact(det, width, height):
@@ -244,8 +257,10 @@ def main(argv=None):
     stable = arrays['stable_mask'].astype(bool) & np.isfinite(xyz).all(axis=-1)
     intrinsic = arrays['intrinsic']
     normal, offset, floor = robust_floor(xyz[(labels == 1) & stable])
-    doors, origin = build_doors(scene, xyz, stable, arrays['instance_id'], intrinsic,
-                                normal, offset, sw, sh)
+    doors, origin, skipped_doors = build_doors(scene, xyz, stable, arrays['instance_id'], intrinsic,
+                                               normal, offset, sw, sh)
+    door_references = doors + skipped_doors
+    missing_door_values = dict.fromkeys(door['id'] for door in door_references)
     right = np.array([1., 0, 0]) - normal[0] * normal
     right /= np.linalg.norm(right)
     forward = np.cross(normal, right)
@@ -264,7 +279,8 @@ def main(argv=None):
                    'contact_confidence': None, 'contact_pixel': None, 'contact_depth_pixel': None,
                    'point_camera': None, 'point_world': None, 'point_ground': None,
                    'contact_on_floor_label': None, 'contact_background_stable': None,
-                   'distances': {}, 'closure_rates': {}, 'distance_2d_main_bbox_norm': None}
+                   'distances': missing_door_values.copy(), 'closure_rates': missing_door_values.copy(),
+                   'distance_2d_main_bbox_norm': None}
             if det:
                 cx, cy = det['center']
                 row['distance_2d_main_bbox_norm'] = float(np.linalg.norm(
@@ -290,8 +306,6 @@ def main(argv=None):
                             row['distances'][door['id']] = float(np.linalg.norm(point - closest))
                     else:
                         row['contact_source'] += '_ray_failed'
-            for door in doors:
-                row['distances'].setdefault(door['id'], None)
             previous = next((p for p in reversed(rows) if p['track_id'] == tid), None)
             for door in doors:
                 rate = None
@@ -303,12 +317,12 @@ def main(argv=None):
     calibration = metric_calibration(doors, args.door_width_m)
     factor = calibration['metres_per_model_unit']
     for row in rows:
-        row['distances_estimated_m'] = {k: v * factor if v is not None else None
+        row['distances_estimated_m'] = {k: scale_value(v, factor)
                                         for k, v in row['distances'].items()}
-        row['closure_rates_estimated_m_per_s'] = {k: v * factor if v is not None else None
+        row['closure_rates_estimated_m_per_s'] = {k: scale_value(v, factor)
                                                   for k, v in row['closure_rates'].items()}
         row['point_ground_estimated_m'] = ([v * factor for v in row['point_ground']]
-                                            if row['point_ground'] is not None else None)
+                                            if factor is not None and row['point_ground'] is not None else None)
     dump(out / 'metric_calibration.json', calibration)
     geometry = {'units': 'LingBot model units, not pixels or calibrated metres',
         'estimated_metric_calibration_file': 'metric_calibration.json',
@@ -316,21 +330,25 @@ def main(argv=None):
         'ground_axes': ['right along fitted floor', 'forward along fitted floor', 'fitted floor normal'],
         'source_to_depth_pixel_transform': '(uv+0.5)*[depth_width/source_width,depth_height/source_height]-0.5',
         'intrinsic': intrinsic.tolist(), 'reference_extrinsic': arrays['reference_extrinsic'].tolist(),
-        'doors': doors}
+        'doors': doors, 'skipped_doors': skipped_doors}
     dump(out / 'ground_geometry.json', geometry)
     dump(out / 'trajectory_3d.json', {'source': meta, 'primary_track_id': primary_id,
                                     'geometry_file': 'ground_geometry.json',
                                     'estimated_metric_calibration': calibration, 'frames': rows})
-    csv_file = export_csv(out, rows, doors, calibration)
+    csv_file = export_csv(out, rows, door_references, calibration)
     render_frames(out, args.tracking, rows, doors, sw, sh, w, h)
     render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal, offset, primary_id)
-    render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal, offset, primary_id,
-                   scale=factor, unit='estimated m', suffix='_estimated_metres',
-                   assumed_width=args.door_width_m)
-    write_viewer(out, rows, doors, xyz, labels, stable, origin, basis, meta, primary_id, calibration, csv_file)
+    if factor is not None:
+        render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal, offset, primary_id,
+                       scale=factor, unit='estimated m', suffix='_estimated_metres',
+                       assumed_width=args.door_width_m)
+    else:
+        # A retry in the same output folder must not retain the previous calibration's plots.
+        for filename in ('trajectory_3d_preview_estimated_metres.png', 'floor_fit_validation_estimated_metres.png'):
+            (out / filename).unlink(missing_ok=True)
+    write_viewer(out, rows, doors, xyz, labels, stable, origin, basis, meta, primary_id,
+                 calibration, csv_file, skipped_doors=skipped_doors)
     valid = [r for r in rows if r['valid_3d'] and r['track_id'] == primary_id]
-    if not valid:
-        raise ValueError('No valid ground contacts')
     # Verify floor constraints, ray reprojection and actual saved distances independently.
     for r in valid:
         assert abs(np.dot(normal, r['point_camera']) + offset) < 1e-8
@@ -348,11 +366,16 @@ def main(argv=None):
                     expected = np.linalg.norm(np.cross(p - q[0], unit))
             assert abs(expected - r['distances'][door['id']]) < 1e-8
     assert len(rows) == meta['frame_count'] * len(ids)
-    assert max(image_errors) < 1e-6
-    summaries = {d['id']: {'name': d['name'], 'first': valid[0]['distances'][d['id']],
-        'last': valid[-1]['distances'][d['id']],
-        'minimum': min(r['distances'][d['id']] for r in valid),
-        'maximum': max(r['distances'][d['id']] for r in valid)} for d in doors}
+    maximum_image_error = max(image_errors, default=None)
+    if maximum_image_error is not None:
+        assert maximum_image_error < 1e-6
+    summaries = {}
+    for door in door_references:
+        door_id = door['id']
+        distances = [r['distances'][door_id] for r in valid if r['distances'][door_id] is not None]
+        summaries[door_id] = {'name': door['name'], 'first': distances[0] if distances else None,
+                              'last': distances[-1] if distances else None,
+                              'minimum': min(distances, default=None), 'maximum': max(distances, default=None)}
     limitations = [
         'Depth and camera estimates are not physically calibrated; model scale is clip-specific.',
         'Estimated metres assume the selected door-leaf width; one global scale factor does not establish ground truth.',
@@ -366,24 +389,26 @@ def main(argv=None):
     ]
     summary = {'video': meta['source_video'], 'primary_track_id': primary_id,
         'total_frames': meta['frame_count'], 'detected_primary_frames': meta['track_frame_counts'][str(primary_id)],
-        'valid_3d_primary_frames': len(valid), 'first_valid_frame': valid[0]['frame_index'],
-        'last_valid_frame': valid[-1]['frame_index'], 'fps': meta['fps'],
+        'valid_3d_primary_frames': len(valid), 'first_valid_frame': valid[0]['frame_index'] if valid else None,
+        'last_valid_frame': valid[-1]['frame_index'] if valid else None, 'fps': meta['fps'],
         'contact_source_counts': {s: sum(r['contact_source'] == s for r in rows)
                                   for s in sorted({r['contact_source'] for r in rows})},
-        'door_count_segmented': len(doors) - 1, 'main_entrance_is_reference': True,
+        'door_count_segmented': len(door_references) - 1, 'door_count_reconstructed': len(doors) - 1,
+        'skipped_doors': skipped_doors, 'main_entrance_is_reference': True,
         'distance_summary_model_units': summaries, 'floor_fit': floor,
         'estimated_metric_calibration': calibration,
         'distance_csv_file': csv_file,
-        'distance_summary_estimated_metres': {key: {k: v * factor if isinstance(v, (int, float)) else v
+        'distance_summary_estimated_metres': {key: {k: v if k == 'name' else scale_value(v, factor)
                                                     for k, v in value.items()} for key, value in summaries.items()},
-        'maximum_ground_point_reprojection_error_pixels': max(image_errors),
+        'maximum_ground_point_reprojection_error_pixels': maximum_image_error,
         'source_video_sha256': meta['source_video_sha256'],
         'tracking_json_sha256': sha(args.tracking / 'detections.json'),
         'background_npz_sha256': sha(args.background / 'segmented_background.npz'),
         'script_sha256': sha(__file__),
         'viewer_controls_sha256': sha(HERE / 'door_distance_viewer.js'), 'limitations': limitations,
         'checks': {'full_source_timeline_preserved': True, 'source_video_hash_matches_depth_run': True,
-                   'ground_plane_constraint_and_reprojection': True, 'independent_segment_distance_checks': True}}
+                   'ground_plane_constraint_and_reprojection': True if valid else None,
+                   'independent_segment_distance_checks': True if valid else None}}
     (out / 'README.txt').write_text(
         'One-video YOLO tracking and estimated 3D floor distances\n\n'
         'Open viewer.html to synchronize the annotated video frames, 3D person position and distance curves.\n'
@@ -391,11 +416,9 @@ def main(argv=None):
         'trajectory_3d.json retains full frame timing, ground contacts, 3D coordinates and all door distances.\n'
         f'{csv_file} is a wide table, one row per original frame and track; empty cells mean unavailable.\n'
         'ground_geometry.json records the plane, camera, coordinate mapping and each door-reference definition.\n'
-        'metric_calibration.json records the assumed door-leaf width, reference doors and uniform metric scale.\n'
-        'Viewer unit switch rescales the 3D axes, distances, curves and rates together; image pixels and time are unchanged.\n'
-        'Default estimated metres assume 0.825 m leaves and use the median scale of uncropped door panels.\n'
-        'Edit the assumed width/reference in the viewer; Download current CSV exports the current settings.\n'
-        'The saved CSV/JSON use the default CLI calibration, with explicit estimated-metre columns.\n'
+        'metric_calibration.json records the assumed leaf width, reference doors and scale availability.\n'
+        'When an uncropped reference is available, the viewer can switch between model units and estimated metres.\n'
+        'The saved CSV and JSON leave metre estimates empty when no uncropped reference supports calibration.\n'
         'closure_rate is change in distance per source-video second; negative means approaching.\n'
         'No temporal smoothing, interpolation, automatic relabelling or event-time estimate is applied.\n\n'
         + '\n'.join(limitations) + '\n\n'
@@ -476,16 +499,17 @@ def render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal,
     sampling[::4, ::4] = True
     keep = stable & sampling
     valid = [r for r in rows if r['valid_3d'] and r['track_id'] == tid]
-    track = np.array([r['point_ground'] for r in valid]) * scale
+    track = np.array([r['point_ground'] for r in valid]).reshape(-1, 3) * scale
     fig = plt.figure(figsize=(14, 6.2), layout='constrained')
     ax = fig.add_subplot(1, 2, 1, projection='3d')
     for label in np.unique(labels[keep]):
         p = points[keep & (labels == label)]
         ax.scatter(*p.T, s=.6, color=SEMANTIC_COLOURS[label] / 255,
                    alpha=.18 if label == 0 else .4, depthshade=False, rasterized=True)
-    ax.plot(*track.T, color='#007b8a', lw=3, label='Person ground track')
-    ax.scatter(*track[0], color='#007b8a', marker='o', s=30)
-    ax.scatter(*track[-1], color='#007b8a', marker='X', s=60)
+    if valid:
+        ax.plot(*track.T, color='#007b8a', lw=3, label='Person ground track')
+        ax.scatter(*track[0], color='#007b8a', marker='o', s=30)
+        ax.scatter(*track[-1], color='#007b8a', marker='X', s=60)
     for door in doors:
         seg = np.array(door['segment_ground']) * scale
         ax.plot(*seg.T, color=door['colour'], lw=4)
@@ -496,17 +520,20 @@ def render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal,
     ax.set_zlabel('Height above fitted floor')
     ax.set_title('Estimated 3D floor trajectory; main reference at origin')
     ax = fig.add_subplot(1, 2, 2)
-    for door in doors:
-        ax.plot([r['t'] for r in valid], [r['distances'][door['id']] * scale for r in valid],
-                color=door['colour'], label=door['name'], lw=2.7 if door['primary'] else 1.5)
     ax.set(xlabel='Source-video time (s)', ylabel=f'Estimated distance ({unit})',
            title='Distances to floor-level door references', xlim=(0, max(r['t'] for r in rows)))
     ax.grid(alpha=.2)
-    ax.legend(fontsize=8, loc='best')
-    last = valid[-1]['t']
-    ax.axvspan(last + 1e-3, max(r['t'] for r in rows), alpha=.08, color='grey')
-    ax.text(.02, .02, 'Shaded: feet unobserved or person absent; no extrapolated distances.',
-            transform=ax.transAxes, fontsize=8, va='bottom')
+    if valid:
+        for door in doors:
+            ax.plot([r['t'] for r in valid], [r['distances'][door['id']] * scale for r in valid],
+                    color=door['colour'], label=door['name'], lw=2.7 if door['primary'] else 1.5)
+        ax.legend(fontsize=8, loc='best')
+        last = valid[-1]['t']
+        ax.axvspan(last + 1e-3, max(r['t'] for r in rows), alpha=.08, color='grey')
+        ax.text(.02, .02, 'Shaded: feet unobserved or person absent; no extrapolated distances.',
+                transform=ax.transAxes, fontsize=8, va='bottom')
+    else:
+        ax.text(.5, .5, 'No valid 3D ground contacts', ha='center', transform=ax.transAxes)
     fig.suptitle('YOLO floor contacts projected into existing LingBot geometry', fontsize=13)
     if suffix:
         fig.supxlabel(f'Assumed door-leaf width: {assumed_width:.3f} m; global scale from uncropped doors. '
@@ -518,7 +545,8 @@ def render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal,
         seg = np.asarray(door['segment_ground']) * scale
         axes[0].plot(seg[:, 0], seg[:, 1], color=door['colour'], lw=4, label=door['name'])
         axes[0].scatter(*seg.mean(axis=0)[:2], color=door['colour'], marker='*' if door['primary'] else 's', s=70)
-    axes[0].plot(track[:, 0], track[:, 1], '-o', color='#007b8a', ms=2)
+    if valid:
+        axes[0].plot(track[:, 0], track[:, 1], '-o', color='#007b8a', ms=2)
     axes[0].set(xlabel=f'Right ({unit})', ylabel=f'Forward ({unit})', title='Top-down fitted-floor coordinates')
     axes[0].axis('equal')
     axes[0].legend(fontsize=8)
@@ -532,7 +560,7 @@ def render_figures(out, rows, doors, xyz, labels, stable, origin, basis, normal,
 
 
 def write_viewer(out, rows, doors, xyz, labels, stable, origin, basis, meta, tid, calibration,
-                 csv_file='distances.csv'):
+                 csv_file='distances.csv', *, skipped_doors=()):
     points = (xyz - origin) @ basis
     sampling = np.zeros_like(stable)
     sampling[::4, ::4] = True
@@ -581,7 +609,8 @@ def write_viewer(out, rows, doors, xyz, labels, stable, origin, basis, meta, tid
     data = json.dumps({'rows': track_rows, 'doors': [{'id': d['id'], 'name': d['name'], 'colour': d['colour']}
                        for d in doors], 'fps': meta['fps'], 'markerIndex': marker_index,
                        'videoStem': Path(meta['source_video']).stem,
-                       'calibration': calibration, 'sceneCoordinates': base_coordinates}, allow_nan=False)
+                       'calibration': calibration, 'sceneCoordinates': base_coordinates,
+                       'skippedDoors': skipped_doors}, allow_nan=False)
     reference_options = ('<option value="uncropped_median">Median of uncropped doors (recommended)</option>'
                          '<option value="all_median">Median of all segmented doors (includes cropped)</option>')
     reference_options += ''.join(f'<option value="{html.escape(c["door_id"])}">'
@@ -602,10 +631,10 @@ h2{font-size:17px}img{width:100%;height:auto;display:block}button{padding:8px 18
 <p class="notice"><strong>Main entrance:</strong> the bottom-centre image point projected onto the fitted floor.
 It is a reference, not a measured doorway threshold. Other targets approximate the floor-level positions of segmented door panels.</p>
 <div class="card"><div class="metric">
-<label for="measurement-units">Measurements <select id="measurement-units"><option value="model">Model units (original)</option><option value="metres">Estimated metres</option></select></label>
-<label for="door-width">Assumed door-leaf width (m) <input id="door-width" type="number" min="0.001" step="0.001" value="{{ASSUMED_WIDTH}}" list="door-width-presets"></label>
+<label for="measurement-units">Measurements <select id="measurement-units"{{METRE_CONTROLS_DISABLED}}><option value="model">Model units (original)</option><option value="metres">Estimated metres</option></select></label>
+<label for="door-width">Assumed door-leaf width (m) <input id="door-width" type="number" min="0.001" step="0.001" value="{{ASSUMED_WIDTH}}" list="door-width-presets"{{METRE_CONTROLS_DISABLED}}></label>
 <datalist id="door-width-presets"><option value="0.725">M8: 72.5 cm</option><option value="0.760">Custom: 76 cm</option><option value="0.825">M9: 82.5 cm</option><option value="0.925">M10: 92.5 cm</option></datalist>
-<label for="scale-reference">Scale reference <select id="scale-reference">{{REFERENCE_OPTIONS}}</select></label>
+<label for="scale-reference">Scale reference <select id="scale-reference"{{METRE_CONTROLS_DISABLED}}>{{REFERENCE_OPTIONS}}</select></label>
 </div><p id="unit-description">Original LingBot model units. These 3D units are not image pixels.</p>
 <p id="scale-note"></p><p id="scale-error" role="alert"></p>
 <p class="muted">Assuming a door width sets one scale for the entire scene; it does not correct shape errors.
@@ -631,6 +660,7 @@ lists door-leaf widths of 72.5 cm (M8), 82.5 cm (M9) and 92.5 cm (M10). Actual w
     page = (page.replace('MAX_FRAME', str(len(track_rows) - 1)).replace('SCENE_HTML', scene_html)
             .replace('GRAPH_HTML', graph_html).replace('DATA_JSON', data)
             .replace('{{ASSUMED_WIDTH}}', str(calibration['assumed_door_leaf_width_m']))
+            .replace('{{METRE_CONTROLS_DISABLED}}', ' disabled' if calibration['metres_per_model_unit'] is None else '')
             .replace('{{DISTANCE_CSV}}', html.escape(csv_file))
             .replace('{{VIDEO_NAME}}', html.escape(Path(meta['source_video']).stem))
             .replace('{{REFERENCE_OPTIONS}}', reference_options))

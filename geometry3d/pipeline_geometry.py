@@ -356,8 +356,9 @@ def join_geometry(features, trajectory, geometry, summary):
             'distances_model': row['distances'], 'distances_estimated_m': row['distances_estimated_m'],
             'closure_rates_model_per_s': row['closure_rates'],
             'closure_rates_estimated_m_per_s': row['closure_rates_estimated_m_per_s']}
+    calibration = summary['estimated_metric_calibration']
     features['info']['depth'] = {'provider': 'LingBot', 'source_video_sha256': summary['source_video_sha256'],
-        'geometry_extension_version': '1.0', 'metric_calibration': summary['estimated_metric_calibration'],
+        'geometry_extension_version': '1.0', 'metric_calibration': calibration,
         'causal': False, 'scene_geometry_uses_whole_clip': True,
         'door_id_scope': '1-based object instance IDs in the input segmentation; separate from 2D exit order',
         'main_entrance': 'bottom-centre floor reference, not a measured doorway threshold'}
@@ -370,7 +371,8 @@ def join_geometry(features, trajectory, geometry, summary):
         'Track hindsight summaries remain unsuitable for online prediction.')
     features['data']['scene_summary']['geometry_3d'] = {'door_ids': list(rows[0]['distances']) if rows else [],
         'valid_frames': sum(r['valid_3d'] for r in rows), 'total_frames': len(rows),
-        'metric_scale_is_assumed': True}
+        'metric_scale_is_assumed': 'metres_per_model_unit' not in calibration
+        or calibration['metres_per_model_unit'] is not None}
     return features
 
 
