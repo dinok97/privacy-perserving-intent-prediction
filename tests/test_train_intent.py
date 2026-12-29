@@ -73,6 +73,12 @@ class TrainWithTiers(unittest.TestCase):
 
         self.assertEqual(memberships(self.clips, self.splits), memberships(reversed_clips, reversed_splits))
 
+    def test_hash_names_assign_the_same_group(self):
+        first = ti.assign_group(None, "vid_fcdf33f19e6c")
+        second = ti.assign_group(None, "vid_fcdf33f19e6c_2")
+        self.assertEqual(first, "vid_fcdf33f19e6c")
+        self.assertEqual(second, first)
+
     def test_every_clip_has_all_five_tiers(self):
         self.assertEqual(len(self.clips), len(self.paths))
         for clip in self.clips:
@@ -123,16 +129,26 @@ class TrainWithTiers(unittest.TestCase):
 
     def test_source_manifest_limits_the_clips_to_the_listed_videos(self):
         manifest = Path(self.temp.name) / "manifest.json"
-        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4"),
-                  ("enter", f"{DATES[5]}_cam_enter_missing.mp4")]
+        videos = [
+            ("enter", f"{DATES[0]}_cam_enter_1.mp4"),
+            ("enter", f"{DATES[0]}_cam_enter_2.mp4"),
+            ("pass", f"{DATES[1]}_cam_pass_1.mp4"),
+            ("pass", f"{DATES[1]}_cam_pass_2.mp4"),
+            ("enter", f"{DATES[5]}_cam_enter_missing.mp4"),
+        ]
         manifest.write_text(json.dumps({"clips": [{"source_label": label, "source_filename": name}
                                                   for label, name in videos]}), encoding="utf-8")
         clips, audit = ti.load_clips(self.root, source_videos=ti.read_source_videos(manifest), tiers=ti.TIERS)
         self.assertEqual({clip.source_video for clip in clips},
-                         {("enter", f"{DATES[0]}_cam_enter"), ("pass", f"{DATES[1]}_cam_pass")})
-        self.assertEqual(len(clips), 4)  # two numbered tracks per source video
+                         {
+                             ("enter", f"{DATES[0]}_cam_enter_1"),
+                             ("enter", f"{DATES[0]}_cam_enter_2"),
+                             ("pass", f"{DATES[1]}_cam_pass_1"),
+                             ("pass", f"{DATES[1]}_cam_pass_2"),
+                         })
+        self.assertEqual(len(clips), 4)
         self.assertEqual(audit["feature_files_outside_source_cohort"], len(self.paths) - 4)
-        self.assertEqual(audit["source_videos_without_features_exported"], 1)
+        self.assertEqual(audit["source_videos_without_feature_files_exported"], 1)
         self.assertEqual(audit["missing_source_videos"],
                          [["enter", f"{DATES[5]}_cam_enter_missing"]])
 

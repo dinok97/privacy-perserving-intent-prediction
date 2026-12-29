@@ -12,9 +12,9 @@ import re
 import numpy as np
 
 if __package__:
-    from .match_thesis_videos import read_source_videos, source_video_key
+    from .match_thesis_videos import read_source_videos
 else:
-    from match_thesis_videos import read_source_videos, source_video_key
+    from match_thesis_videos import read_source_videos
 
 
 DEFAULT_DATA = Path("data/pipeline_results/data")
@@ -49,6 +49,7 @@ class Clip:
 
 
 def read_groups(path):
+    """Read group assignments from a path (CSV file)"""
     if path is None:
         return None
     groups = {}
@@ -63,6 +64,37 @@ def read_groups(path):
                 raise ValueError(f"Invalid or repeated source_clip in {path}: {source!r}")
             groups[source] = group
     return groups
+
+
+# Group assignment task, make sure to use the same groups for training and evaluation, 
+# so that clips from the same recording are never split across train/validation/test.
+# currently only support grouping based on:
+# 1. a CSV file with source_clip and group columns
+# 2. video hash in the source_clip name (vid_<hash>_...)
+# 3. recording date in the source_clip name (YYYYMMDD_... or ..._YYYYMMDD_...)
+# If none of these are available, raise an error and ask the user to supply a CSV file.
+def assign_group(groups, source_clip):
+    """Return the group for a source clip: from CSV value, video hash, or recording date."""
+    if groups is not None:
+        if source_clip not in groups:
+            raise ValueError(f"No group for {source_clip!r} in the groups CSV")
+        group = groups[source_clip]
+    else:
+        # try to extract a video hash the source clip name.
+        # example: 
+        # source_clip = vid_abcdef1234567890_1 -> extracted group = vid_abcdef1234567890
+        video_hash = re.search(r"(?:^|_)vid_([0-9a-fA-F]+)(?:_\d+)?$", source_clip)
+        if video_hash is not None:
+            group = f"vid_{video_hash.group(1)}"
+        else:
+            # try to extract a recording date from the source clip name
+            # example: 
+            # source_clip = motion_20260605_131200_4s -> extracted group = 20260605
+            date = re.search(r"(?:^|_)(\d{8})(?:_|$)", source_clip)
+            if date is None:
+                raise ValueError(f"No recording date or video hash in {source_clip!r}. Supply --groups-csv.")
+            group = date[1]
+    return group
 
 
 def tier_view(data):
@@ -90,7 +122,11 @@ def attach_tiers(path, data, clip, tiers, audit):
 
 
 def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
-    """F0 files drive the labels, groups and split; `tiers` are the extra files every clip must have."""
+    """
+    Load all *_features.json files under `root`, returning a list of Clip objects and an audit dict.
+    
+    F0 files drive the labels, groups and split; `tiers` are the extra files every clip must have.
+    """
     files = sorted(root.rglob("*_features.json"))
     if not files:
         raise ValueError(f"No *_features.json files found in {root}")
@@ -99,14 +135,14 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
     labels = Counter()
     schemas = Counter()
     matched_sources = set()
-    video_labels = {}
     candidates = []
     for path in files:
         document = json.loads(path.read_text(encoding="utf-8"))
         info = document["info"]
-        folder = path.relative_to(root).parts[0]
         clip_stem = Path(info.get("clip")).stem or path.stem.removesuffix("_features")
-        source_video = source_video_key(folder, clip_stem)
+        clip_stem = re.sub(r"_undistorted(?=$|_(?:enter|pass|exit)_\d+$)", "", clip_stem)
+        clip_stem = re.sub(r"(_(?:enter|pass|exit))_\d+$", r"\1", clip_stem)
+        source_video = (str(info["label"]), clip_stem) # set of (clip_label, clip_stem)
         if source_videos is not None and source_video not in source_videos:
             audit["feature_files_outside_source_cohort"] += 1
             continue
@@ -117,74 +153,51 @@ def load_clips(root, groups=None, *, source_videos=None, tiers=("F0",)):
         schemas[schema] += 1
         label = info.get("label")
         labels[label or "missing"] += 1
-        # if folder in ("masterdata_enter", "masterdata_pass") and label != folder.removeprefix("masterdata_"):
-        #     audit["labels_differing_from_source_folder"] += 1 # just informational; the label is what matters for training.
-        video_hash = info.get("clip_video_sha256")
-        if video_hash:
-            video_labels.setdefault(video_hash, set()).add(label)
-        else:
-            audit["files_without_video_hash"] += 1
         if label in LABELS:
             candidates.append((path, info, document["data"], source_video))
 
+    unique_source_videos = list({clip_name for _, clip_name in source_videos}) if source_videos is not None else []
+    unique_matched_sources = list({clip_name for _, clip_name in matched_sources}) if source_videos is not None else []
     if source_videos is not None:
         if not matched_sources:
             raise ValueError(f"No feature exports in {root} match the requested source videos.")
         missing_source_videos = sorted(source_videos - matched_sources)
         audit["feature_files_without_exit_label"] = len(candidates)
-        audit["source_videos_total"] = len(source_videos)
-        audit["source_videos_with_feature_files_exported"] = len(matched_sources)
-        audit["source_videos_without_feature_files_exported"] = len(missing_source_videos)
-        #audit["source_videos_without_feature_files_exported_details"] = [[label, clip_stem] for label, clip_stem in missing_source_videos]
+        audit["source_videos_total"] = len(unique_source_videos)
+        audit["source_videos_with_feature_files_exported"] = len(unique_matched_sources)
+        audit["source_videos_without_feature_files_exported"] = len(unique_matched_sources) - len(unique_matched_sources)
+        audit["missing_source_videos"] = [[label, clip_stem] for label, clip_stem in missing_source_videos]
         audit.setdefault("feature_files_outside_source_cohort", 0)
 
     audit["non_enter_or_pass_labels"] = labels.total() - len(candidates)
 
-    # conflicting_video_hashes: counts the number of unique video hashes that have more than one label.
-    # conflicts = {key for key, values in video_labels.items() if len(values) > 1}
-    # audit["conflicting_video_hashes"] = len(conflicts)
-    # newest_hashes = {info.get("clip_video_sha256") for _, info, _, _ in candidates
-    #                  if info["schema_version"] == "feat-0.4"}
-    # seen = set()
     clips = []
     for path, info, data, source_video in candidates:
-        # video_hash = info.get("clip_video_sha256")
-        # if video_hash in conflicts:
-        #     audit["conflicting_clips_excluded"] += 1
-        #     continue
-        # if video_hash and (video_hash in seen or
-        #                    (video_hash in newest_hashes and info["schema_version"] == "feat-0.3")):
-        #     audit["repeated_clips_excluded"] += 1
-        #     continue
-        # if video_hash:
-        #     seen.add(video_hash)
-
         _, source_clip = source_video
-        if groups is not None:
-            if source_clip not in groups:
-                raise ValueError(f"No group for {source_clip!r} in the groups CSV")
-            group = groups[source_clip]
-        else:
-            # the first 8-digit date, at the start or after an underscore: 20251022_x, motion_20260605_131200_4s
-            date = re.search(r"(?:^|_)(\d{8})(?:_|$)", source_clip)
-            if date is None:
-                raise ValueError(f"No recording date (YYYYMMDD) in {source_clip!r}. Supply --groups-csv.")
-            group = date[1]
+        group = assign_group(groups, source_clip)
         scene = data.get("scene_summary", {})
         target = scene.get("target", {})
         track_start = data.get("track_summary", {}).get("causal", {})
         if info["schema_version"] == "feat-0.3":
             backfill_motion(data["frames"], info)
             audit["legacy_clips_backfilled"] += 1
-        clip = Clip(group, LABELS[info["label"]], data["frames"],
-                    target.get("segment_px"), scene, track_start, feature_path=path,
-                    source_video=source_video)
+        clip = Clip(
+            group, 
+            LABELS[info["label"]], 
+            data["frames"],
+            target.get("segment_px"), 
+            scene, 
+            track_start, 
+            feature_path=path,
+            source_video=source_video
+        )
         if attach_tiers(path, data, clip, tiers, audit):
             clips.append(clip)
     return clips, {"input_labels": dict(labels), "input_schemas": dict(schemas), **audit}
 
 
 def number(value):
+    """Convert a value to a float, returning NaN for non-numeric or infinite values."""
     return float(value) if isinstance(value, (int, float)) and np.isfinite(value) else np.nan
 
 
@@ -652,7 +665,7 @@ def argument(parser_function):
     return convert
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--output", type=Path, default=Path("data/training/intent"),
@@ -661,11 +674,11 @@ def main():
                         help="all (default), one of logistic, gru, lstm, cnn, or a comma-separated list such as gru,lstm")
     parser.add_argument("--features", type=argument(parse_feature_sets), default=FEATURE_SETS, metavar="SETS",
                         help="all (default) = core4 and F0-F4; or names and ranges such as F1,F4 / F2-F4 / "
-                             "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
-                             "privacy tier (needs the *_features_F<n>.json files next to the exports)")
+                                "core4,F0-F2. core4 = four-signal baseline; F0-F4 = every field kept by that "
+                                "privacy tier (needs the *_features_F<n>.json files next to the exports)")
     parser.add_argument("--include-3d", action="store_true",
                         help="Add the per-frame LingBot 3D features (geometry_3d) to F0-F4. F1-F4 keep only the "
-                             "3D fields their tier does not strip. Whole-clip 3D estimates are never used.")
+                                "3D fields their tier does not strip. Whole-clip 3D estimates are never used.")
     parser.add_argument("--horizon", type=float, default=1.0, help="Seconds before the event")
     parser.add_argument("--window", type=float, default=0.5, help="Seconds of observed motion")
     parser.add_argument("--steps", type=int, default=6, help="Samples in each model input window")
@@ -673,7 +686,7 @@ def main():
     parser.add_argument("--groups-csv", type=Path, help="Optional source_clip,group mapping")
     parser.add_argument("--source-manifest", type=Path,
                         help="Only use the source videos in this manifest, e.g. Jesper's cohort from "
-                             "match_thesis_videos.py (default: every export). The notebook uses it by default.")
+                                "match_thesis_videos.py (default: every export). The notebook uses it by default.")
     parser.add_argument("--holdout-group", help="Use one whole camera or layout group for testing")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5, help="Epochs without validation improvement before stopping")
@@ -682,6 +695,12 @@ def main():
                         help="Model training seed; train/validation/test assignment always uses seed 42 for reproducibility")
     parser.add_argument("--dry-run", action="store_true", help="Inspect data and split coverage without fitting a model")
     args = parser.parse_args()
+    return parser, args
+
+
+def main():
+    parser, args = parse_args()
+    
     if not all(np.isfinite(v) and v > 0 for v in (args.horizon, args.window, args.max_gap)):
         parser.error("--horizon, --window and --max-gap must be positive and finite")
     if args.steps < 3 or args.epochs < 1 or args.patience < 1:
@@ -690,21 +709,26 @@ def main():
     variants, models = args.features, args.model
     outputs = {variant: args.output / variant for variant in variants}
     if not args.dry_run:
-        for output in outputs.values():  # check every folder before the first model is trained
+        for output in outputs.values():  
+            # check every folder before the first model is trained
             if output.exists() and any(output.iterdir()):
                 parser.error(f"Choose an empty --output directory for this run ({output} is not empty).")
         if set(models) & {"gru", "lstm", "cnn"}:
             try:
-                import torch  # Check before writing any model files.
+                import torch  # Check PyTorch before writing any model files.
             except ImportError:
                 parser.error("Install PyTorch to train the GRU, LSTM or 1D-CNN.")
 
     tiers = tuple(dict.fromkeys(("F0", *(variant for variant in variants if variant in TIERS))))
     if args.source_manifest is not None and not args.source_manifest.is_file():
         parser.error(f"{args.source_manifest} not found. Create it with training/match_thesis_videos.py.")
-    clips, audit = load_clips(args.data, read_groups(args.groups_csv),
-                              source_videos=read_source_videos(args.source_manifest), tiers=tiers)
+    
+    clips, audit = load_clips(root=args.data, 
+                              groups=read_groups(args.groups_csv),
+                              source_videos=read_source_videos(args.source_manifest), 
+                              tiers=tiers)
     splits = split_clips(clips, SPLIT_SEED, args.holdout_group)  # one split shared by every feature set
+    
     reference = None
     for variant in variants:
         datasets, coverage, feature_names = make_datasets(clips, splits, args, variant)
