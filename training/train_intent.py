@@ -1,4 +1,30 @@
-"""Train binary pedestrian-intent baselines from exported feature JSON files."""
+"""
+Train and evaluate pedestrian-intent classification models.
+
+Feature sets:
+    ``core4``: Four hand-selected baseline signals.
+    ``F0``–``F4``: Features available at each privacy tier. The corresponding
+    ``*_features_F<n>.json`` files are required.
+
+Hyperparameter tuning is optional. By default, models use their configured
+parameters. Pass ``--tune yes`` to select parameters using validation ROC-AUC;
+the test set is reserved for final evaluation. Tuning takes longer because it
+trains several candidate configurations for each selected model.
+
+Examples:
+    Inspect data and split coverage without training::
+        python training/train_intent.py --dry-run
+
+    Train logistic regression on the four-signal baseline::
+        python training/train_intent.py --model logistic --features core4 --output data/training/logistic-run
+
+    Tune GRU, LSTM, and CNN on F0 features::
+        python training/train_intent.py --model gru,lstm,cnn --features F0 --tune yes --output data/training/tuned-run
+
+Each selected feature-set output directory must be empty or not yet exist.
+Run ``python training/train_intent.py --help`` for all options.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -29,6 +55,36 @@ FEATURE_NAMES = (
 TIERS = ("F0", "F1", "F2", "F3", "F4")
 FEATURE_SETS = ("core4", *TIERS)
 HIDDEN = 16
+DEFAULT_DROPOUT = 0.1
+DEFAULT_LEARNING_RATE = 0.001
+DEFAULT_WEIGHT_DECAY = 0.0001
+DEFAULT_BATCH_SIZE = 32
+LOGISTIC_C_VALUES = (0.01, 0.1, 1.0, 10.0, 100.0)
+NETWORK_HYPERPARAMETER_CONFIGS = (
+    {"hidden_size": 8, "dropout": 0.1, "learning_rate": 0.001,
+     "weight_decay": 0.0001, "batch_size": 32},
+    {"hidden_size": 16, "dropout": 0.1, "learning_rate": 0.001,
+     "weight_decay": 0.0001, "batch_size": 32},
+    {"hidden_size": 32, "dropout": 0.1, "learning_rate": 0.001,
+     "weight_decay": 0.0001, "batch_size": 32},
+    {"hidden_size": 16, "dropout": 0.3, "learning_rate": 0.001,
+     "weight_decay": 0.0001, "batch_size": 32},
+    {"hidden_size": 16, "dropout": 0.1, "learning_rate": 0.0003,
+     "weight_decay": 0.0001, "batch_size": 16},
+)
+DEFAULT_HYPERPARAMETERS = {
+    "logistic": {"C": 1.0, "class_weight": "balanced", "max_iter": 1000},
+    **{
+        model: {
+            "hidden_size": HIDDEN,
+            "dropout": DEFAULT_DROPOUT,
+            "learning_rate": DEFAULT_LEARNING_RATE,
+            "weight_decay": DEFAULT_WEIGHT_DECAY,
+            "batch_size": DEFAULT_BATCH_SIZE,
+        }
+        for model in ("gru", "lstm", "cnn")
+    },
+}
 SPLIT_SEED = 42
 SUPPORTED_SCHEMAS = ("feat-0.3", "feat-0.4")
 LABELS = {"pass": 0, "enter": 1}
@@ -489,25 +545,31 @@ def aggregate(values):
     return np.concatenate((values.mean(axis=1), values.var(axis=1), values[:, -1]), axis=1)
 
 
-def train_logistic(datasets, output, seed):
+def train_logistic(datasets, output, seed, hyperparameters=None):
     import joblib
     from sklearn.linear_model import LogisticRegression
 
+    params = hyperparameters or DEFAULT_HYPERPARAMETERS["logistic"]
     train, labels = datasets["train"]
-    model = LogisticRegression(class_weight="balanced", max_iter=1000, random_state=seed)
+    model = LogisticRegression(
+        C=params["C"],
+        class_weight=params["class_weight"],
+        max_iter=params["max_iter"],
+        random_state=seed,
+    )
     model.fit(aggregate(train), labels)
     joblib.dump(model, output / "logistic.joblib")
     return model.predict_proba(aggregate(datasets["test"][0]))[:, 1]
 
 
-def build_gru(input_size):
+def build_gru(input_size, hidden_size=HIDDEN, dropout=DEFAULT_DROPOUT):
     from torch import nn
 
     class IntentGRU(nn.Module):
         def __init__(self):
             super().__init__()
-            self.gru = nn.GRU(input_size, hidden_size=HIDDEN, batch_first=True)
-            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+            self.gru = nn.GRU(input_size, hidden_size=hidden_size, batch_first=True)
+            self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden_size, 1))
 
         def forward(self, values):  # values: (batch, steps, channels)
             _, hidden = self.gru(values)
@@ -516,14 +578,14 @@ def build_gru(input_size):
     return IntentGRU()
 
 
-def build_lstm(input_size):
+def build_lstm(input_size, hidden_size=HIDDEN, dropout=DEFAULT_DROPOUT):
     from torch import nn
 
     class IntentLSTM(nn.Module):
         def __init__(self):
             super().__init__()
-            self.lstm = nn.LSTM(input_size, hidden_size=HIDDEN, batch_first=True)
-            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+            self.lstm = nn.LSTM(input_size, hidden_size=hidden_size, batch_first=True)
+            self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden_size, 1))
 
         def forward(self, values):  # values: (batch, steps, channels)
             _, (hidden, _) = self.lstm(values)
@@ -532,7 +594,7 @@ def build_lstm(input_size):
     return IntentLSTM()
 
 
-def build_cnn(input_size):
+def build_cnn(input_size, hidden_size=HIDDEN, dropout=DEFAULT_DROPOUT):
     """Two 1D convolutions along time, global average pooling, linear output (as in Jesper, Sec. 4.6.1)."""
     from torch import nn
 
@@ -542,10 +604,10 @@ def build_cnn(input_size):
             # padding=1 keeps the number of time steps; the kernel size of 3 is our choice
             # (the thesis does not state it).
             self.conv = nn.Sequential(
-                nn.Conv1d(input_size, HIDDEN, kernel_size=3, padding=1), nn.ReLU(),
-                nn.Conv1d(HIDDEN, HIDDEN, kernel_size=3, padding=1), nn.ReLU(),
+                nn.Conv1d(input_size, hidden_size, kernel_size=3, padding=1), nn.ReLU(),
+                nn.Conv1d(hidden_size, hidden_size, kernel_size=3, padding=1), nn.ReLU(),
             )
-            self.head = nn.Sequential(nn.Dropout(0.1), nn.Linear(HIDDEN, 1))
+            self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(hidden_size, 1))
 
         def forward(self, values):  # values: (batch, steps, channels)
             features = self.conv(values.transpose(1, 2))  # Conv1d wants (batch, channels, steps)
@@ -554,13 +616,24 @@ def build_cnn(input_size):
     return IntentCNN()
 
 
-def train_network(name, build, datasets, output, args):
+def train_network(
+    name,
+    build,
+    datasets,
+    output,
+    args,
+    hyperparameters=None,
+    *,
+    prediction_split="test",
+    save_model=True,
+):
     """Shared training loop for the GRU, 1D-CNN, and LSTM: same data, loss, optimiser and early stopping."""
     from copy import deepcopy
     import torch
     from torch import nn
     from torch.utils.data import DataLoader, TensorDataset
 
+    params = hyperparameters or DEFAULT_HYPERPARAMETERS[name]
     requested = getattr(args, "device", "auto")
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if requested == "auto" else requested)
     patience = getattr(args, "patience", 5)
@@ -574,9 +647,21 @@ def train_network(name, build, datasets, output, args):
     }
     x_train, y_train = tensors["train"]
     x_val, y_val = (tensor.to(device) for tensor in tensors["validation"])
-    model = build(x_train.shape[-1]).to(device)
-    batches = DataLoader(TensorDataset(x_train, y_train), batch_size=32, shuffle=True)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=0.0001)
+    model = build(
+        x_train.shape[-1],
+        hidden_size=params["hidden_size"],
+        dropout=params["dropout"],
+    ).to(device)
+    batches = DataLoader(
+        TensorDataset(x_train, y_train),
+        batch_size=params["batch_size"],
+        shuffle=True,
+    )
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=params["learning_rate"],
+        weight_decay=params["weight_decay"],
+    )
     criterion = nn.BCEWithLogitsLoss(pos_weight=((1 - y_train).sum() / y_train.sum()).to(device))
     best_loss = float("inf")
     best_state = None
@@ -597,22 +682,80 @@ def train_network(name, build, datasets, output, args):
     if best_state is None:
         raise RuntimeError(f"{name} training did not produce a finite validation loss.")
     model.load_state_dict(best_state)
-    torch.save({"state_dict": best_state, "input_size": x_train.shape[-1], "hidden_size": HIDDEN,
-                "best_epoch": best_epoch + 1}, output / f"{name}.pt")
+    if save_model:
+        torch.save(
+            {
+                "state_dict": best_state,
+                "input_size": x_train.shape[-1],
+                "hidden_size": params["hidden_size"],
+                "hyperparameters": params,
+                "best_epoch": best_epoch + 1,
+            },
+            output / f"{name}.pt",
+        )
     with torch.no_grad():
-        return model(tensors["test"][0].to(device)).sigmoid().cpu().numpy()
+        return model(tensors[prediction_split][0].to(device)).sigmoid().cpu().numpy()
 
 
-def train_gru(datasets, output, args):
-    return train_network("gru", build_gru, datasets, output, args)
+def train_gru(datasets, output, args, hyperparameters=None, **kwargs):
+    return train_network("gru", build_gru, datasets, output, args, hyperparameters, **kwargs)
 
 
-def train_lstm(datasets, output, args):
-    return train_network("lstm", build_lstm, datasets, output, args)
+def train_lstm(datasets, output, args, hyperparameters=None, **kwargs):
+    return train_network("lstm", build_lstm, datasets, output, args, hyperparameters, **kwargs)
 
 
-def train_cnn(datasets, output, args):
-    return train_network("cnn", build_cnn, datasets, output, args)
+def train_cnn(datasets, output, args, hyperparameters=None, **kwargs):
+    return train_network("cnn", build_cnn, datasets, output, args, hyperparameters, **kwargs)
+
+
+def tune_hyperparameters(name, datasets, output, args):
+    """Choose model parameters by validation ROC-AUC without using test data."""
+    if name == "logistic":
+        from sklearn.linear_model import LogisticRegression
+
+        candidates = [
+            {"C": value, "class_weight": "balanced", "max_iter": 1000}
+            for value in LOGISTIC_C_VALUES
+        ]
+        train_values, train_labels = datasets["train"]
+        validation_values, validation_labels = datasets["validation"]
+        train_features = aggregate(train_values)
+        validation_features = aggregate(validation_values)
+        scores = []
+        for params in candidates:
+            model = LogisticRegression(
+                C=params["C"],
+                class_weight=params["class_weight"],
+                max_iter=params["max_iter"],
+                random_state=args.seed,
+            )
+            model.fit(train_features, train_labels)
+            probabilities = model.predict_proba(validation_features)[:, 1]
+            scores.append(evaluate(validation_labels, probabilities)["roc_auc"])
+    elif name in ("gru", "lstm", "cnn"):
+        candidates = [dict(params) for params in NETWORK_HYPERPARAMETER_CONFIGS]
+        trainers = {"gru": train_gru, "lstm": train_lstm, "cnn": train_cnn}
+        scores = []
+        for params in candidates:
+            probabilities = trainers[name](
+                datasets,
+                output,
+                args,
+                params,
+                prediction_split="validation",
+                save_model=False,
+            )
+            scores.append(evaluate(datasets["validation"][1], probabilities)["roc_auc"])
+    else:
+        raise ValueError(f"Unknown model for hyperparameter tuning: {name}")
+
+    best_index = max(range(len(scores)), key=scores.__getitem__)
+    return candidates[best_index], {
+        "selected": candidates[best_index],
+        "validation_roc_auc": float(scores[best_index]),
+        "candidates_evaluated": len(candidates),
+    }
 
 
 def evaluate(labels, probabilities):
@@ -690,6 +833,8 @@ def parse_args():
     parser.add_argument("--holdout-group", help="Use one whole camera or layout group for testing")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5, help="Epochs without validation improvement before stopping")
+    parser.add_argument("--tune", choices=("yes", "no"), default="no",
+                        help="Tune model hyperparameters using validation ROC-AUC (default: no)")
     parser.add_argument("--device", default="auto", help="auto (GPU if available), cpu or cuda")
     parser.add_argument("--seed", type=int, default=42,
                         help="Model training seed; train/validation/test assignment always uses seed 42 for reproducibility")
@@ -736,6 +881,7 @@ def main():
             reference = coverage
         elif coverage != reference:  # cannot happen while windows come from F0; guards the comparison
             parser.error(f"{variant} saw different clips than {variants[0]}; the models would not be comparable.")
+        
         report = {
             "horizon_s": args.horizon, "window_s": args.window, "steps": args.steps,
             "max_gap_s": args.max_gap, "seed": args.seed, "split_seed": SPLIT_SEED,
@@ -748,21 +894,58 @@ def main():
         shown = {key: value for key, value in report.items() if key != "feature_order"}
         if variant != variants[0]:  # the split and audit are identical, so print them once
             shown = {key: shown[key] for key in ("feature_set", "feature_count")}
-        print(json.dumps(shown, indent=2), flush=True)
+        print(json.dumps(shown, indent=2), flush=True) # print information to console
+        
         if args.dry_run:
             continue
         if any(len(set(labels)) != 2 for _, labels in datasets.values()):
             parser.error("Every split needs usable enter and pass windows. Check coverage or choose another horizon.")
+        
         output = outputs[variant]
         output.mkdir(parents=True, exist_ok=True)
         datasets, report["normalization"] = normalize(datasets)
         report["test_metrics"] = {}
-        trainers = {"logistic": lambda: train_logistic(datasets, output, args.seed),
-                    "gru": lambda: train_gru(datasets, output, args),
-                    "lstm": lambda: train_lstm(datasets, output, args),
-                    "cnn": lambda: train_cnn(datasets, output, args)}
+        tune = args.tune == "yes"
+        selected_hyperparameters = {
+            name: dict(DEFAULT_HYPERPARAMETERS[name]) for name in models
+        }
+        tuning_results = {}
+        if tune:
+            for name in models:
+                selected_hyperparameters[name], tuning_results[name] = tune_hyperparameters(
+                    name, datasets, output, args
+                )
+        for name, params in selected_hyperparameters.items():
+            if name != "logistic":
+                params["epochs"] = args.epochs
+                params["patience"] = args.patience
+        report["hyperparameters"] = selected_hyperparameters
+        report["hyperparameter_tuning"] = {
+            "enabled": tune,
+            "selection_metric": "validation_roc_auc" if tune else None,
+            "results": tuning_results,
+        }
+        trainers = {
+            "logistic": lambda: train_logistic(
+                datasets, output, args.seed, selected_hyperparameters["logistic"]
+            ),
+            "gru": lambda: train_gru(
+                datasets, output, args, selected_hyperparameters["gru"]
+            ),
+            "lstm": lambda: train_lstm(
+                datasets, output, args, selected_hyperparameters["lstm"]
+            ),
+            "cnn": lambda: train_cnn(
+                datasets, output, args, selected_hyperparameters["cnn"]
+            ),
+            }
+        
+        # train and evaluate the model
         for model in models:
-            report["test_metrics"][model] = evaluate(datasets["test"][1], trainers[model]())
+            true_labels = datasets["test"][1]
+            probabilities = trainers[model]()
+            report["test_metrics"][model] = evaluate(true_labels, probabilities)
+        
         (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report["test_metrics"], indent=2))
 
