@@ -52,11 +52,13 @@ def predict(model, run, datasets, device):
         return joblib.load(run / "logistic.joblib").predict_proba(ti.aggregate(test_x))[:, 1]
     import torch
     checkpoint = torch.load(run / f"{model}.pt", map_location=device)
-    if checkpoint["hidden_size"] != ti.HIDDEN:
-        raise SystemExit(f"{run / (model + '.pt')} was trained with hidden size {checkpoint['hidden_size']} "
-                         f"but train_intent.py now has HIDDEN = {ti.HIDDEN}.")
     builders = {"gru": ti.build_gru, "lstm": ti.build_lstm, "cnn": ti.build_cnn}
-    network = builders[model](checkpoint["input_size"]).to(device)
+    hyperparameters = checkpoint.get("hyperparameters", {})
+    network = builders[model](
+        checkpoint["input_size"],
+        hidden_size=checkpoint["hidden_size"],
+        dropout=hyperparameters.get("dropout", ti.DEFAULT_DROPOUT),
+    ).to(device)
     network.load_state_dict(checkpoint["state_dict"])
     network.eval()
     with torch.no_grad():

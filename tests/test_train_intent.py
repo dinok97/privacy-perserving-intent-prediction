@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -73,6 +74,12 @@ class TrainWithTiers(unittest.TestCase):
 
         self.assertEqual(memberships(self.clips, self.splits), memberships(reversed_clips, reversed_splits))
 
+    def test_hash_names_assign_the_same_group(self):
+        first = ti.assign_group(None, "vid_fcdf33f19e6c")
+        second = ti.assign_group(None, "vid_fcdf33f19e6c_2")
+        self.assertEqual(first, "vid_fcdf33f19e6c")
+        self.assertEqual(second, first)
+
     def test_every_clip_has_all_five_tiers(self):
         self.assertEqual(len(self.clips), len(self.paths))
         for clip in self.clips:
@@ -123,16 +130,26 @@ class TrainWithTiers(unittest.TestCase):
 
     def test_source_manifest_limits_the_clips_to_the_listed_videos(self):
         manifest = Path(self.temp.name) / "manifest.json"
-        videos = [("enter", f"{DATES[0]}_cam_enter.mp4"), ("pass", f"{DATES[1]}_cam_pass.mp4"),
-                  ("enter", f"{DATES[5]}_cam_enter_missing.mp4")]
+        videos = [
+            ("enter", f"{DATES[0]}_cam_enter_1.mp4"),
+            ("enter", f"{DATES[0]}_cam_enter_2.mp4"),
+            ("pass", f"{DATES[1]}_cam_pass_1.mp4"),
+            ("pass", f"{DATES[1]}_cam_pass_2.mp4"),
+            ("enter", f"{DATES[5]}_cam_enter_missing.mp4"),
+        ]
         manifest.write_text(json.dumps({"clips": [{"source_label": label, "source_filename": name}
                                                   for label, name in videos]}), encoding="utf-8")
         clips, audit = ti.load_clips(self.root, source_videos=ti.read_source_videos(manifest), tiers=ti.TIERS)
         self.assertEqual({clip.source_video for clip in clips},
-                         {("enter", f"{DATES[0]}_cam_enter"), ("pass", f"{DATES[1]}_cam_pass")})
-        self.assertEqual(len(clips), 4)  # two numbered tracks per source video
+                         {
+                             ("enter", f"{DATES[0]}_cam_enter_1"),
+                             ("enter", f"{DATES[0]}_cam_enter_2"),
+                             ("pass", f"{DATES[1]}_cam_pass_1"),
+                             ("pass", f"{DATES[1]}_cam_pass_2"),
+                         })
+        self.assertEqual(len(clips), 4)
         self.assertEqual(audit["feature_files_outside_source_cohort"], len(self.paths) - 4)
-        self.assertEqual(audit["source_videos_without_features_exported"], 1)
+        self.assertEqual(audit["source_videos_without_feature_files_exported"], 1)
         self.assertEqual(audit["missing_source_videos"],
                          [["enter", f"{DATES[5]}_cam_enter_missing"]])
 
@@ -143,6 +160,15 @@ class TrainWithTiers(unittest.TestCase):
         self.assertEqual(ti.parse_feature_sets("core4,F0-F1"), ("core4", "F0", "F1"))
         self.assertEqual(ti.parse_models("all"), ("logistic", "gru", "lstm", "cnn"))
         self.assertEqual(ti.parse_models("cnn"), ("cnn",))
+
+    def test_hyperparameter_tuning_is_opt_in(self):
+        with patch.object(sys, "argv", ["train_intent.py"]):
+            _, default_args = ti.parse_args()
+        with patch.object(sys, "argv", ["train_intent.py", "--tune", "yes"]):
+            _, tuned_args = ti.parse_args()
+
+        self.assertEqual(default_args.tune, "no")
+        self.assertEqual(tuned_args.tune, "yes")
         self.assertEqual(ti.parse_models("cnn, lstm, gru"), ("gru", "lstm", "cnn"))
         for bad in ("F4-F1", "F5", "F1-core4", ""):
             with self.assertRaises(ValueError):
@@ -169,6 +195,25 @@ class TrainWithTiers(unittest.TestCase):
             self.assertEqual(probabilities.shape, (len(model_data["test"][1]),), variant)
             self.assertTrue(np.isfinite(probabilities).all(), variant)
 
+    def test_logistic_tuning_selects_using_validation_data(self):
+        labels = np.array([0, 1, 0, 1], dtype=np.int64)
+        values = np.zeros((4, 3, 2), dtype=np.float32)
+        values[:, :, 0] = (labels * 2 - 1)[:, None]
+        datasets = {
+            "train": (values, labels),
+            "validation": (values.copy(), labels.copy()),
+            "test": (values.copy(), labels.copy()),
+        }
+        with tempfile.TemporaryDirectory() as out:
+            params, result = ti.tune_hyperparameters(
+                "logistic", datasets, Path(out), SETTINGS
+            )
+
+        self.assertIn(params["C"], ti.LOGISTIC_C_VALUES)
+        self.assertEqual(result["selected"], params)
+        self.assertEqual(result["candidates_evaluated"], len(ti.LOGISTIC_C_VALUES))
+        self.assertEqual(result["validation_roc_auc"], 1.0)
+
     @unittest.skipIf(torch is None, "PyTorch is not installed")
     def test_recurrent_and_cnn_models_map_a_window_to_one_logit(self):
         values = torch.zeros(5, SETTINGS.steps, 9)
@@ -185,6 +230,56 @@ class TrainWithTiers(unittest.TestCase):
                     self.assertTrue((Path(out) / f"{name}.pt").is_file())
                 self.assertEqual(probabilities.shape, (len(model_data["test"][1]),), f"{variant} {name}")
                 self.assertTrue(((0 <= probabilities) & (probabilities <= 1)).all(), f"{variant} {name}")
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed")
+    def test_network_tuning_returns_a_validation_selected_configuration(self):
+        labels = np.array([0, 1, 0, 1], dtype=np.int64)
+        values = np.zeros((4, 3, 2), dtype=np.float32)
+        values[:, :, 0] = (labels * 2 - 1)[:, None]
+        datasets = {
+            "train": (values, labels),
+            "validation": (values.copy(), labels.copy()),
+            "test": (values.copy(), labels.copy()),
+        }
+        args = SimpleNamespace(seed=7, device="cpu", epochs=2, patience=1)
+        with tempfile.TemporaryDirectory() as out:
+            params, result = ti.tune_hyperparameters(
+                "gru", datasets, Path(out), args
+            )
+
+        self.assertIn(params, ti.NETWORK_HYPERPARAMETER_CONFIGS)
+        self.assertEqual(result["selected"], params)
+        self.assertEqual(
+            result["candidates_evaluated"],
+            len(ti.NETWORK_HYPERPARAMETER_CONFIGS),
+        )
+        self.assertTrue(np.isfinite(result["validation_roc_auc"]))
+
+    @unittest.skipIf(torch is None, "PyTorch is not installed")
+    def test_horizon_runner_restores_tuned_network_architecture(self):
+        from training import test_horizons
+
+        hyperparameters = {"hidden_size": 8, "dropout": 0.3}
+        network = ti.build_gru(2, **hyperparameters)
+        labels = np.array([0, 1], dtype=np.int64)
+        values = np.zeros((2, 3, 2), dtype=np.float32)
+        datasets = {"test": (values, labels)}
+        with tempfile.TemporaryDirectory() as temporary:
+            torch.save(
+                {
+                    "state_dict": network.state_dict(),
+                    "input_size": 2,
+                    **hyperparameters,
+                    "hyperparameters": hyperparameters,
+                },
+                Path(temporary) / "gru.pt",
+            )
+            probabilities = test_horizons.predict(
+                "gru", Path(temporary), datasets, "cpu"
+            )
+
+        self.assertEqual(probabilities.shape, labels.shape)
+        self.assertTrue(np.isfinite(probabilities).all())
 
 
 if __name__ == "__main__":
